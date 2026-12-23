@@ -144,6 +144,20 @@ static char *extract_gemini_response(const char *json, int *prompt_tokens, int *
     return out.data;
 }
 
+static int is_code_file(const char *name) {
+    const char *ext = strrchr(name, '.');
+    if (!ext) return 0;
+    const char *allowed[] = {
+        ".c", ".h", ".m", ".swift", ".js", ".ts", ".jsx", ".tsx",
+        ".html", ".css", ".json", ".md", ".py", ".rs", ".sh", ".zsh",
+        ".yml", ".yaml", ".toml", ".txt", ".sql", ".xml", NULL
+    };
+    for (int i = 0; allowed[i]; i++) {
+        if (strcasecmp(ext, allowed[i]) == 0) return 1;
+    }
+    return 0;
+}
+
 /* Recursively read project files into context buffer */
 static void collect_files(const char *dir_path, Buffer *ctx) {
     DIR *d = opendir(dir_path);
@@ -153,6 +167,9 @@ static void collect_files(const char *dir_path, Buffer *ctx) {
         if (ent->d_name[0] == '.') continue;
         if (strcmp(ent->d_name, "node_modules") == 0) continue;
 
+        size_t name_len = strlen(ent->d_name);
+        if (name_len >= 4 && strcasecmp(ent->d_name + name_len - 4, ".app") == 0) continue;
+
         char path[1024];
         snprintf(path, sizeof(path), "%s/%s", dir_path, ent->d_name);
 
@@ -160,7 +177,7 @@ static void collect_files(const char *dir_path, Buffer *ctx) {
         if (stat(path, &st) != 0) continue;
         if (S_ISDIR(st.st_mode)) {
             collect_files(path, ctx);
-        } else if (S_ISREG(st.st_mode) && st.st_size < 65536) {
+        } else if (S_ISREG(st.st_mode) && is_code_file(ent->d_name) && st.st_size < 262144) {
             FILE *f = fopen(path, "rb");
             if (!f) continue;
             char *content = malloc(st.st_size + 1);
