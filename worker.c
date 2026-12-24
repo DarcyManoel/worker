@@ -1338,15 +1338,20 @@ static void *markdown_string(const char *text) {
 static void add_message(const char *text, int kind) {
     void *label = make_label(kind == 3 ? "" : text, kind == 2 ? 11 : 13);
     set_bool(label, "setSelectable:", 1);
+    if (kind == 2) {
+        set_bool(label, "setEditable:", 0);
+        set_bool(label, "setUsesSingleLineMode:", 0);
+    }
     if (kind == 3) {
         /* without this, clicking selectable text drops its styling */
         set_bool(label, "setAllowsEditingTextAttributes:", 1);
         set_object(label, "setAttributedStringValue:", markdown_string(text));
     }
-    UiSize size = text_size(label, WIDTH - 110);
+    UiSize size = text_size(label, kind == 2 ? WIDTH - 48 : WIDTH - 110);
     if (kind == 2) {
         set_object(label, "setTextColor:", color("tertiaryLabelColor"));
-        set_frame(label, WIDTH - size.w - 24, g_message_top - 6, size.w, size.h);
+        MSG(void, UiSize)(label, SEL_("setFrameSize:"), (UiSize){WIDTH - 48, size.h});
+        set_frame(label, 24, g_message_top - 6, WIDTH - 48, size.h);
         set_object(g_list, "addSubview:", label);
         g_message_top += size.h + 6;
     } else {
@@ -1605,8 +1610,14 @@ static void handle_line(void *context) {
         if (length > 8) line[length - 1] = '\0';
         char note[800];
         int is_spec = line[2] == 'P';
-        snprintf(note, sizeof(note), "%s%s", is_spec ? "" : "Scout Round 1: ", line + (is_spec ? 7 : 8));
-        if (!is_spec || line[7]) add_message(note, 2);
+        char *content = line + (is_spec ? 7 : 8);
+        while (*content == '[' || *content == ' ') content++;
+        size_t clen = strlen(content);
+        while (clen > 0 && (content[clen - 1] == ']' || content[clen - 1] == '\r' || content[clen - 1] == '\n' || content[clen - 1] == ' ')) {
+            content[--clen] = '\0';
+        }
+        snprintf(note, sizeof(note), "%s%s", is_spec ? "" : "Scout Round 1: ", content);
+        if (!is_spec || content[0] != '\0') add_message(note, 2);
     } else if (strncmp(line, "[MODEL: ", 8) == 0) {
         snprintf(g_used_model, sizeof(g_used_model), "%.*s", (int)strcspn(line + 8, "]"), line + 8);
     } else if (strncmp(line, "[USAGE: ", 8) == 0) {
