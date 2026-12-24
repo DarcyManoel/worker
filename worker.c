@@ -225,7 +225,7 @@ static int key_path(Provider provider, char *path, size_t size) {
     const char *home = getenv("HOME");
     if (!home) return 0;
     snprintf(path, size, "%s/%s", home,
-             provider == PROVIDER_GEMINI ? ".coworker_key" : ".openrouter_key");
+             provider == PROVIDER_GEMINI ? ".worker_key" : ".openrouter_key");
     return 1;
 }
 
@@ -494,9 +494,9 @@ static char *base64(const unsigned char *bytes, size_t length) {
     return out;
 }
 
-/* The window lists the attached paths, one per line, in COWORKER_ATTACHMENTS */
+/* The window lists the attached paths, one per line, in WORKER_ATTACHMENTS */
 static void load_attachments(Buffer *text) {
-    const char *list = getenv("COWORKER_ATTACHMENTS");
+    const char *list = getenv("WORKER_ATTACHMENTS");
     while (list && *list) {
         size_t length = strcspn(list, "\n");
         char path[1024];
@@ -716,7 +716,7 @@ static int failover_list(char list[][128]) {
     int count = 0;
     snprintf(list[count++], 128, "%s", DEFAULT_MODEL);
     snprintf(list[count++], 128, "openrouter/free");
-    const char *found = getenv("COWORKER_FREE_MODELS");
+    const char *found = getenv("WORKER_FREE_MODELS");
     while (found && *found && count < MAX_MODELS) {
         size_t length = strcspn(found, "\n");
         if (length > 0 && length < 128) snprintf(list[count++], 128, "%.*s", (int)length, found);
@@ -772,7 +772,7 @@ static char *call_model(const char *model, const char *system_text, const char *
 
 /* Earlier turns, set by the window; "it" and "that" in a new message refer to these */
 static void append_history(Buffer *out) {
-    const char *history = getenv("COWORKER_HISTORY");
+    const char *history = getenv("WORKER_HISTORY");
     if (!history || !*history) return;
     const char *heading = "\nEARLIER CONVERSATION (context only; the files shown are current, do not redo past requests):\n";
     buf_append(out, heading, strlen(heading));
@@ -1665,7 +1665,7 @@ static void add_sent_cards(void) {
     int per_row = (int)((WIDTH - 32 + CARD_GAP) / (CARD_W + CARD_GAP));
     for (int i = 0; i < g_attached_count; i++) {
         char snapshot[1200];
-        snprintf(snapshot, sizeof(snapshot), "/tmp/coworker-%d-sent%d-%s",
+        snprintf(snapshot, sizeof(snapshot), "/tmp/worker-%d-sent%d-%s",
                  (int)getpid(), g_sent_count, file_name(g_attached[i]));
         g_sent = realloc(g_sent, (g_sent_count + 1) * sizeof(char *));
         g_sent[g_sent_count] = strdup(copy_file(g_attached[i], snapshot) ? snapshot : g_attached[i]);
@@ -1895,7 +1895,7 @@ static void attach_path(const char *path) {
     snprintf(copy, sizeof(copy), "%s", path);
     /* screenshot thumbnails live in temporary folders that vanish, so keep our own copy */
     if (strstr(path, "TemporaryItems") || strstr(path, "/var/folders/")) {
-        snprintf(copy, sizeof(copy), "/tmp/coworker-%d-%lld-%s", (int)getpid(), now_ms(), file_name(path));
+        snprintf(copy, sizeof(copy), "/tmp/worker-%d-%lld-%s", (int)getpid(), now_ms(), file_name(path));
         FILE *in = fopen(path, "rb");
         FILE *out = in ? fopen(copy, "wb") : NULL;
         char chunk[8192];
@@ -1998,7 +1998,7 @@ static void on_open_attachment(void *self, void *command, void *sender) {
         SEL_("initWithContentRect:styleMask:backing:defer:"), (UiRect){0, 0, 640, 520}, 11, 2, 0);
     const char *name = file_name(path);
     int skip = 0; /* hide the snapshot prefix from the title */
-    sscanf(name, "coworker-%*d-sent%*d-%n", &skip);
+    sscanf(name, "worker-%*d-sent%*d-%n", &skip);
     set_object(window, "setTitle:", string(name + skip));
     get(window, "center");
 
@@ -2085,7 +2085,7 @@ static signed char on_drop(void *self, void *command, void *info) {
         }
         if (data) {
             char path[256];
-            snprintf(path, sizeof(path), "/tmp/coworker-%d-%lld-screenshot.png", (int)getpid(), now_ms());
+            snprintf(path, sizeof(path), "/tmp/worker-%d-%lld-screenshot.png", (int)getpid(), now_ms());
             if (MSG(signed char, void *, signed char)(data, SEL_("writeToFile:atomically:"), string(path), 1)) {
                 attach_path(path);
             }
@@ -2134,7 +2134,7 @@ static int attach_clipboard(void) {
         }
         if (data) {
             char path[256];
-            snprintf(path, sizeof(path), "/tmp/coworker-%d-%lld-pasted.png", (int)getpid(), now_ms());
+            snprintf(path, sizeof(path), "/tmp/worker-%d-%lld-pasted.png", (int)getpid(), now_ms());
             if (MSG(signed char, void *, signed char)(data, SEL_("writeToFile:atomically:"), string(path), 1)) {
                 attach_path(path);
             }
@@ -2197,7 +2197,7 @@ static int prompt_for_key(void) {
     read_key_file(provider, key, sizeof(key));
     void *alert = get(get(CLS("NSAlert"), "alloc"), "init");
     set_object(alert, "setMessageText:", string(provider == PROVIDER_GEMINI ? "Google Gemini API key" : "OpenRouter API key"));
-    set_object(alert, "setInformativeText:", string(provider == PROVIDER_GEMINI ? "Saved to ~/.coworker_key" : "Saved to ~/.openrouter_key"));
+    set_object(alert, "setInformativeText:", string(provider == PROVIDER_GEMINI ? "Saved to ~/.worker_key" : "Saved to ~/.openrouter_key"));
     MSG(void *, void *)(alert, SEL_("addButtonWithTitle:"), string("Save"));
     MSG(void *, void *)(alert, SEL_("addButtonWithTitle:"), string("Cancel"));
     void *field = make_view("NSTextField", 0, 0, 340, 24);
@@ -2318,7 +2318,7 @@ static void remember_turn(int code, int stopped) {
     Buffer joined;
     buf_init(&joined, total + 1);
     for (int i = first; i < g_history_count; i++) buf_append(&joined, g_history[i], strlen(g_history[i]));
-    setenv("COWORKER_HISTORY", joined.data, 1);
+    setenv("WORKER_HISTORY", joined.data, 1);
     free(joined.data);
 }
 
@@ -2465,8 +2465,8 @@ static void send_or_stop(void) {
             buf_append(&paths, g_attached[i], strlen(g_attached[i]));
             buf_append(&paths, "\n", 1);
         }
-        if (g_attached_count) setenv("COWORKER_ATTACHMENTS", paths.data, 1);
-        else unsetenv("COWORKER_ATTACHMENTS");
+        if (g_attached_count) setenv("WORKER_ATTACHMENTS", paths.data, 1);
+        else unsetenv("WORKER_ATTACHMENTS");
         add_message(shown.data, 1);
         free(g_last_message);
         g_last_message = strdup(shown.data);
@@ -2719,9 +2719,9 @@ static void ensure_app_bundle(char **argv) {
     // Check if we are already inside an App Bundle structure (e.g. *.app/Contents/MacOS/*)
     if (strstr(real_exe, ".app/Contents/MacOS/") != NULL) return;
 
-    // Construct proposed app name from executable name or default to "Coworker"
+    // Construct proposed app name from executable name or default to "Worker"
     char *base = strrchr(real_exe, '/');
-    char app_name[256] = "Coworker";
+    char app_name[256] = "Worker";
     if (base && *(base + 1)) {
         snprintf(app_name, sizeof(app_name), "%s", base + 1);
     }
@@ -2760,7 +2760,7 @@ static void ensure_app_bundle(char **argv) {
             "    <key>CFBundleExecutable</key>\n"
             "    <string>%s</string>\n"
             "    <key>CFBundleIdentifier</key>\n"
-            "    <string>com.coworker.%s</string>\n"
+            "    <string>com.worker.%s</string>\n"
             "    <key>CFBundleInfoDictionaryVersion</key>\n"
             "    <string>6.0</string>\n"
             "    <key>CFBundleName</key>\n"
