@@ -1435,7 +1435,6 @@ static void conclude_turn(int code, int stopped) {
     if (stopped) problem = "Cancelled";
     else if (code != 0) problem = g_error[0] ? g_error : "Request process failed";
     else if (strstr(g_output.data, "[PATCH ERROR]")) problem = "Patch did not apply";
-    else if (strstr(g_output.data, "[NO ACTIONS PARSED]")) problem = "No file actions in reply";
     else if (strstr(g_output.data, "[TRUNCATED]")) problem = "Cut off at 8,192 tokens";
     set_running(0);
     /* a failed request gets only the divider; a finished one also shows what it did */
@@ -2009,7 +2008,8 @@ int main(int argc, char **argv) {
     }
 
     const char *sys_prompt =
-        "You are an autonomous file-editing agent. Output ONLY XML action blocks and NO prose.\n"
+        "You are an autonomous file-editing and coding agent. When the user asks a question, requests an explanation, or asks for an analysis without requesting file changes, you must reply directly in plain prose so your answer appears in the chat bubble. Do NOT create markdown or text files (like answer.md) to hold your answers. Only output <CREATE>, <PATCH>, or <DELETE> XML action blocks when the user explicitly asks to create, modify, or delete project files. You may optionally include a brief 1-sentence prose summary alongside file actions.\n\n"
+        "XML Action Formats (when file modifications are requested):\n"
         "1. Create/overwrite: <CREATE path=\"rel/path\">\nfile contents\n</CREATE>\n"
         "2. Edit existing: <PATCH path=\"rel/path\">\n<<<<<<< SEARCH\nexact old lines\n=======\nnew lines\n>>>>>>> REPLACE\n</PATCH>\n"
         "3. Delete: <DELETE path=\"rel/path\" />\n";
@@ -2034,7 +2034,48 @@ int main(int argc, char **argv) {
     if (!reply) return 1;
     printf("[MODEL: %s]\n", used_model);
 
-    if (apply_actions(reply) == 0) {
+    int has_prose = 0;
+    {
+        Buffer prose;
+        buf_init(&prose, strlen(reply) + 1);
+        const char *p = reply;
+        while (*p) {
+            if (strncmp(p, "<CREATE path=", 13) == 0 && (p[13] == '"' || p[13] == '\'')) {
+                const char *end = strstr(p, "</CREATE>");
+                if (end) p = end + 9;
+                else p++;
+            } else if (strncmp(p, "<PATCH path=", 12) == 0 && (p[12] == '"' || p[12] == '\'')) {
+                const char *end = strstr(p, "</PATCH>");
+                if (end) p = end + 8;
+                else {
+                    const char *alt_end = strstr(p, "\n>>>>>>> REPLACE");
+                    if (alt_end) p = alt_end + 15;
+                    else p++;
+                }
+            } else if (strncmp(p, "<DELETE path=", 13) == 0 && (p[13] == '"' || p[13] == '\'')) {
+                const char *end = strstr(p, "</DELETE>");
+                if (end) p = end + 9;
+                else {
+                    const char *q = strchr(p, '>');
+                    if (q) p = q + 1;
+                    else p++;
+                }
+            } else {
+                buf_append(&prose, p, 1);
+                p++;
+            }
+        }
+        char *cleaned = trim_whitespace_copy(prose.data);
+        if (cleaned && cleaned[0] != '\0') {
+            printf("%s\n", cleaned);
+            has_prose = 1;
+        }
+        free(cleaned);
+        free(prose.data);
+    }
+
+    int action_count = apply_actions(reply);
+    if (action_count == 0 && !has_prose) {
         printf("[NO ACTIONS PARSED] Raw model reply:\n%s\n", reply);
     }
     if (truncated) printf("[TRUNCATED] Incomplete edits were skipped.\n");
