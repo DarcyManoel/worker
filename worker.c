@@ -2085,7 +2085,7 @@ static signed char on_drop(void *self, void *command, void *info) {
         }
         if (data) {
             char path[256];
-            snprintf(path, sizeof(path), "/tmp/worker-%d-%lld-screenshot.png", (int)getpid(), now_ms());
+            snprintf(path, sizeof(path), "/tmp/screenshot-%lld.png", now_ms());
             if (MSG(signed char, void *, signed char)(data, SEL_("writeToFile:atomically:"), string(path), 1)) {
                 attach_path(path);
             }
@@ -2134,7 +2134,7 @@ static int attach_clipboard(void) {
         }
         if (data) {
             char path[256];
-            snprintf(path, sizeof(path), "/tmp/worker-%d-%lld-pasted.png", (int)getpid(), now_ms());
+            snprintf(path, sizeof(path), "/tmp/pasted-%lld.png", now_ms());
             if (MSG(signed char, void *, signed char)(data, SEL_("writeToFile:atomically:"), string(path), 1)) {
                 attach_path(path);
             }
