@@ -19,9 +19,10 @@
 #define MAX_RESP    (512 * 1024)
 #define DEFAULT_MODEL "gemini-3.5-flash-lite"
 #define SCOUT_GEMINI_MODEL "gemini-3.5-flash-lite"
-#define MAX_OUTPUT_TOKENS 8192
-#define SAFETY_LIMIT 262144            /* 256 KB of generated text, or of a plain response */
-#define RAW_STREAM_LIMIT (8 * 1048576) /* SSE framing is many times larger than its text */
+#define MAX_OUTPUT_TOKENS 65536
+#define SAFETY_LIMIT 262144            /* generated text allowed before a file action must have appeared */
+#define EXTENDED_SAFETY_LIMIT (2 * 1048576)
+#define RAW_STREAM_LIMIT (48 * 1048576) /* SSE framing is many times larger than its text */
 #define MAX_MODELS 128
 #define HISTORY_TURNS 20
 #define HISTORY_LIMIT 24000 /* bytes of earlier chat sent with each request */
@@ -300,6 +301,8 @@ typedef struct {
     size_t total_rx_bytes;
     size_t reasoning_bytes;
     int over_limit;
+    int has_actions;
+    const char *limit_reason;
     int truncated;   /* stopped at the output token limit */
     int error_code;  /* HTTP-style code from an error event inside a 200 stream */
     long long last_status_ms;
@@ -407,6 +410,21 @@ static void print_progress(Stream *stream) {
     stream->last_status_ms = now_ms();
 }
 
+/* A long reply is fine if it is editing files; one with no edits is probably looping */
+static int over_text_limit(Stream *stream) {
+    size_t length = stream->reply.len + stream->reasoning_bytes;
+    if (length <= SAFETY_LIMIT) return 0;
+    if (!stream->has_actions) {
+        const char *text = stream->reply.data;
+        stream->has_actions = strstr(text, "<CREATE") || strstr(text, "<PATCH") ||
+                              strstr(text, "<DELETE") || strstr(text, "<<<<<<< SEARCH");
+    }
+    if (!stream->has_actions) stream->limit_reason = "Aborted: 256 KB generated with no file actions";
+    else if (length > EXTENDED_SAFETY_LIMIT) stream->limit_reason = "Aborted: 2 MB safety limit";
+    else return 0;
+    return 1;
+}
+
 static size_t write_cb(void *ptr, size_t size, size_t nmemb, void *userdata) {
     Stream *stream = userdata;
     size_t total = size * nmemb;
@@ -422,8 +440,9 @@ static size_t write_cb(void *ptr, size_t size, size_t nmemb, void *userdata) {
     }
 
     /* Returning less than total makes curl abort the transfer at once */
-    size_t plain_limit = stream->streaming ? RAW_STREAM_LIMIT : SAFETY_LIMIT;
-    if (stream->reply.len + stream->reasoning_bytes > SAFETY_LIMIT || stream->total_rx_bytes > plain_limit) {
+    size_t raw_limit = stream->streaming ? RAW_STREAM_LIMIT : 2 * EXTENDED_SAFETY_LIMIT;
+    if (stream->total_rx_bytes > raw_limit) stream->limit_reason = "Aborted: response size limit";
+    if (over_text_limit(stream) || stream->total_rx_bytes > raw_limit) {
         stream->over_limit = 1;
         return 0;
     }
@@ -439,6 +458,83 @@ static int progress_cb(void *data, curl_off_t dl_total, curl_off_t dl_now,
 }
 
 /* One HTTP attempt. Fills stream and returns curl's result. */
+/* ---- Attachments: text files join the prompt, images are sent as base64 ---- */
+
+#define MAX_ATTACHMENTS 12
+typedef struct { char *data; const char *mime; } Image;
+static Image g_images[MAX_ATTACHMENTS];
+static int g_image_count = 0;
+static int g_send_images = 0; /* off for the scout request */
+
+static const char *image_mime(const char *path) {
+    const char *dot = strrchr(path, '.');
+    if (!dot) return NULL;
+    if (strcasecmp(dot, ".png") == 0) return "image/png";
+    if (strcasecmp(dot, ".jpg") == 0 || strcasecmp(dot, ".jpeg") == 0) return "image/jpeg";
+    if (strcasecmp(dot, ".webp") == 0) return "image/webp";
+    if (strcasecmp(dot, ".gif") == 0) return "image/gif";
+    return NULL;
+}
+
+static char *base64(const unsigned char *bytes, size_t length) {
+    static const char ABC[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    char *out = malloc((length + 2) / 3 * 4 + 1);
+    size_t used = 0;
+    for (size_t i = 0; i < length; i += 3) {
+        unsigned long group = (unsigned long)bytes[i] << 16;
+        if (i + 1 < length) group |= (unsigned long)bytes[i + 1] << 8;
+        if (i + 2 < length) group |= bytes[i + 2];
+        out[used++] = ABC[(group >> 18) & 63];
+        out[used++] = ABC[(group >> 12) & 63];
+        out[used++] = i + 1 < length ? ABC[(group >> 6) & 63] : '=';
+        out[used++] = i + 2 < length ? ABC[group & 63] : '=';
+    }
+    out[used] = '\0';
+    return out;
+}
+
+/* The window lists the attached paths, one per line, in COWORKER_ATTACHMENTS */
+static void load_attachments(Buffer *text) {
+    const char *list = getenv("COWORKER_ATTACHMENTS");
+    while (list && *list) {
+        size_t length = strcspn(list, "\n");
+        char path[1024];
+        snprintf(path, sizeof(path), "%.*s", (int)length, list);
+        list += length + (list[length] == '\n');
+
+        const char *slash = strrchr(path, '/');
+        const char *name = slash ? slash + 1 : path;
+        const char *mime = image_mime(path);
+        size_t limit = mime ? 10 * 1048576 : 512 * 1024;
+
+        FILE *f = fopen(path, "rb");
+        unsigned char *bytes = f ? malloc(limit + 1) : NULL;
+        size_t size = f ? fread(bytes, 1, limit + 1, f) : 0;
+        if (f) fclose(f);
+
+        const char *problem = !f ? "could not be read" : size > limit ? "is too large"
+                            : !mime && memchr(bytes, 0, size) ? "is not a text file or supported image" : NULL;
+        if (problem) {
+            printf("[WARNING] Attachment %s %s, so it was not sent.\n", name, problem);
+        } else if (mime) {
+            if (g_image_count < MAX_ATTACHMENTS) {
+                g_images[g_image_count].data = base64(bytes, size);
+                g_images[g_image_count++].mime = mime;
+                char note[1200];
+                snprintf(note, sizeof(note), "\n--- ATTACHED IMAGE: %s ---\n", name);
+                buf_append(text, note, strlen(note));
+            }
+        } else {
+            char heading[1200];
+            snprintf(heading, sizeof(heading), "\n--- ATTACHED FILE: %s ---\n", name);
+            buf_append(text, heading, strlen(heading));
+            buf_append(text, (char *)bytes, size);
+            buf_append(text, "\n", 1);
+        }
+        free(bytes);
+    }
+}
+
 /* Like curl_easy_perform, but wakes at least every 100 ms to notice Stop */
 static CURLcode perform_cancellable(CURL *curl) {
     CURLM *multi = curl_multi_init();
@@ -483,7 +579,15 @@ static CURLcode perform_request(const char *model, const char *api_key, const ch
         json_escape_append(&payload, system_text);
         APPEND("}]},\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":");
         json_escape_append(&payload, user_text);
-        APPEND("}]}],\"generationConfig\":{\"maxOutputTokens\":");
+        APPEND("}");
+        for (int i = 0; g_send_images && i < g_image_count; i++) {
+            APPEND(",{\"inlineData\":{\"mimeType\":\"");
+            APPEND(g_images[i].mime);
+            APPEND("\",\"data\":\"");
+            APPEND(g_images[i].data);
+            APPEND("\"}}");
+        }
+        APPEND("]}],\"generationConfig\":{\"maxOutputTokens\":");
         APPEND(limit);
         APPEND("}}");
     } else {
@@ -494,11 +598,25 @@ static CURLcode perform_request(const char *model, const char *api_key, const ch
         APPEND(",\"messages\":[{\"role\":\"system\",\"content\":");
         json_escape_append(&payload, system_text);
         APPEND("},{\"role\":\"user\",\"content\":");
-        json_escape_append(&payload, user_text);
+        if (g_send_images && g_image_count) {
+            APPEND("[{\"type\":\"text\",\"text\":");
+            json_escape_append(&payload, user_text);
+            APPEND("}");
+            for (int i = 0; i < g_image_count; i++) {
+                APPEND(",{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:");
+                APPEND(g_images[i].mime);
+                APPEND(";base64,");
+                APPEND(g_images[i].data);
+                APPEND("\"}}");
+            }
+            APPEND("]");
+        } else {
+            json_escape_append(&payload, user_text);
+        }
         APPEND("}],\"stream\":");
         APPEND(stream->streaming ? "true,\"stream_options\":{\"include_usage\":true}" : "false");
         char limits[96];
-        snprintf(limits, sizeof(limits), ",\"max_tokens\":4096,\"reasoning\":{\"enabled\":false}}");
+        snprintf(limits, sizeof(limits), ",\"max_tokens\":%d,\"reasoning\":{\"enabled\":false}}", max_tokens);
         APPEND(limits);
     }
 #undef APPEND
@@ -542,7 +660,10 @@ static char *call_one_model(const char *model, const char *api_key, const char *
         CURLcode result = perform_request(model, api_key, system_text, user_text, max_tokens,
                                           &stream, &http_status);
         if (streaming && stream.line.len > 0 && !stream.over_limit) read_sse_line(&stream);
-        if (!streaming && result == CURLE_OK) read_response_json(&stream, stream.raw.data);
+        if (!streaming && result == CURLE_OK) {
+            read_response_json(&stream, stream.raw.data);
+            if (over_text_limit(&stream)) stream.over_limit = 1;
+        }
 
         /* A cut-off stream is never used: applying half a reply could damage files */
         g_total_prompt += stream.prompt_tokens;
@@ -564,7 +685,7 @@ static char *call_one_model(const char *model, const char *api_key, const char *
             Buffer message;
             buf_init(&message, 512);
             if (stream.over_limit) {
-                snprintf(reason, sizeof(reason), "Response exceeded 256 KB safety limit");
+                snprintf(reason, sizeof(reason), "%s", stream.limit_reason);
             } else if (json_decode_append(&message, json_get(json_get(stream.raw.data, "error"), "message"))) {
                 snprintf(reason, sizeof(reason), "HTTP %ld: %.80s",
                          http_status >= 400 ? http_status : (long)stream.error_code, message.data);
@@ -1073,7 +1194,47 @@ static int at_line_start(const char *reply, const char *p) {
     return p == reply || p[-1] == '\n';
 }
 
-static int apply_actions(const char *reply) {
+/* After an opening SEARCH marker: past REPLACE and any stray </PATCH>, or NULL */
+static const char *patch_block_end(const char *p) {
+    const char *end = strstr(p, "\n>>>>>>> REPLACE");
+    if (!end) return NULL;
+    end += 16;
+    const char *tail = json_space(end);
+    return strncmp(tail, "</PATCH>", 8) == 0 ? tail + 8 : end;
+}
+
+/* The reply with every action block removed, including patches missing their <PATCH> tag */
+static char *extract_prose(const char *reply) {
+    Buffer prose;
+    buf_init(&prose, strlen(reply) + 1);
+    const char *p = reply;
+    while (*p) {
+        const char *end = NULL;
+        int line_start = at_line_start(reply, p);
+        if (line_start && strncmp(p, "<CREATE path=", 13) == 0) {
+            if ((end = strstr(p, "</CREATE>")) != NULL) end += 9;
+        } else if (line_start && (strncmp(p, "<PATCH path=", 12) == 0 || strncmp(p, "<<<<<<< SEARCH", 14) == 0)) {
+            /* the patched code may itself contain "</PATCH>", so find REPLACE first */
+            end = patch_block_end(p);
+        } else if (line_start && strncmp(p, "</PATCH>", 8) == 0) {
+            end = p + 8;
+        } else if (line_start && strncmp(p, "<DELETE path=", 13) == 0) {
+            if ((end = strchr(p, '>')) != NULL) end += 1;
+            if (end && strncmp(json_space(end), "</DELETE>", 9) == 0) end = json_space(end) + 9;
+        }
+        if (end) {
+            p = end;
+        } else {
+            buf_append(&prose, p, 1);
+            p++;
+        }
+    }
+    char *cleaned = trim_whitespace_copy(prose.data);
+    free(prose.data);
+    return cleaned;
+}
+
+static int apply_actions(const char *reply, const char *only_file) {
     int count = 0;
     const char *p = reply;
     while (*p) {
@@ -1110,7 +1271,8 @@ static int apply_actions(const char *reply) {
             if (!s_start || !sep || !r_end) break;
             s_start += 15;
             char *search  = strndup(s_start, sep - s_start);
-            char *replace = strndup(sep + 9, r_end - (sep + 9));
+            /* an empty replacement puts REPLACE directly after the separator */
+            char *replace = strndup(sep + 9, r_end > sep + 9 ? r_end - (sep + 9) : 0);
             patch_file(path, search, replace);
             free(search);
             free(replace);
@@ -1128,6 +1290,22 @@ static int apply_actions(const char *reply) {
                 count++;
             }
             p = q + 1;
+        } else if (at_line_start(reply, p) && strncmp(p, "<<<<<<< SEARCH\n", 15) == 0) {
+            /* a patch with no <PATCH path> wrapper: only safe when there is one candidate file */
+            const char *sep   = strstr(p, "\n=======\n");
+            const char *r_end = strstr(p, "\n>>>>>>> REPLACE");
+            if (!sep || !r_end || r_end < sep) break;
+            if (only_file[0]) {
+                char *search  = strndup(p + 15, sep - (p + 15));
+                char *replace = strndup(sep + 9, r_end > sep + 9 ? r_end - (sep + 9) : 0);
+                patch_file(only_file, search, replace);
+                free(search);
+                free(replace);
+            } else {
+                printf("[PATCH ERROR] A patch did not name its file, so it was skipped.\n");
+            }
+            count++;
+            p = r_end + 16;
         } else {
             p++;
         }
@@ -1146,6 +1324,7 @@ static void *(*get_selector)(const char *);
 static void *(*new_class)(void *, const char *, size_t);
 static signed char (*add_method)(void *, void *, void (*)(void), const char *);
 static void (*register_class)(void *);
+static void *(*set_object_class)(void *, void *);
 static void *msg_send;
 
 #define MSG(result, ...) ((result (*)(void *, void *, ##__VA_ARGS__))msg_send)
@@ -1189,13 +1368,19 @@ static void *make_button(const char *title, void *target, const char *action, do
     return button;
 }
 
+static double g_link_width = 0;
+static void on_link_cursor(void *self, void *command) {
+    MSG(void, UiRect, void *)(self, SEL_("addCursorRect:cursor:"), (UiRect){0, 0, g_link_width, 18},
+                              get(CLS("NSCursor"), "pointingHandCursor"));
+}
+
 static UiSize text_size(void *label, double max_width) {
     return MSG(UiSize, UiRect)(get(label, "cell"), SEL_("cellSizeForBounds:"), (UiRect){0, 0, max_width, 100000});
 }
 
 #define WIDTH 560.0
 #define HEIGHT 600.0
-#define INPUT_TEXT_WIDTH 230.0
+#define INPUT_TEXT_WIDTH 196.0
 
 typedef struct { char id[128]; char name[160]; } FreeModel;
 typedef struct { int count; FreeModel models[MAX_MODELS]; } ModelList;
@@ -1336,7 +1521,37 @@ static void *markdown_string(const char *text) {
 
 /* kind: 0 assistant bubble, 1 user bubble, 2 muted note under the user bubble, 3 Markdown reply */
 static void add_message(const char *text, int kind) {
-    void *label = make_label(kind == 3 ? "" : text, kind == 2 ? 11 : 13);
+    // If kind == 1, text may contain attached files appended after newlines with paperclip icons.
+    // Let's separate the main message text from the attachment filenames if any.
+    char msg_text_buf[8192];
+    snprintf(msg_text_buf, sizeof(msg_text_buf), "%s", text);
+
+    char *att_ptr = NULL;
+    if (kind == 1) {
+        att_ptr = strstr(msg_text_buf, "\n\U0001F4CE ");
+        if (att_ptr) {
+            *att_ptr = '\0';
+            att_ptr += 1; // point to the attachments part
+        }
+    }
+
+    int att_count = 0;
+    char *att_lines[MAX_ATTACHMENTS];
+    if (att_ptr) {
+        char *p = att_ptr;
+        while (*p && att_count < MAX_ATTACHMENTS) {
+            while (*p == '\n') p++;
+            if (!*p) break;
+            if (strncmp(p, "\U0001F4CE ", 5) == 0) p += 5;
+            char *line_end = strchr(p, '\n');
+            if (line_end) *line_end = '\0';
+            att_lines[att_count++] = p;
+            if (!line_end) break;
+            p = line_end + 1;
+        }
+    }
+
+    void *label = make_label(kind == 3 ? "" : msg_text_buf, kind == 2 ? 11 : 13);
     set_bool(label, "setSelectable:", 1);
     if (kind == 2) {
         set_bool(label, "setEditable:", 0);
@@ -1348,15 +1563,74 @@ static void add_message(const char *text, int kind) {
         set_object(label, "setAttributedStringValue:", markdown_string(text));
     }
     UiSize size = text_size(label, kind == 2 ? WIDTH - 48 : WIDTH - 110);
+
     if (kind == 2) {
         set_object(label, "setTextColor:", color("tertiaryLabelColor"));
         MSG(void, UiSize)(label, SEL_("setFrameSize:"), (UiSize){WIDTH - 48, size.h});
         set_frame(label, 24, g_message_top - 6, WIDTH - 48, size.h);
         set_object(g_list, "addSubview:", label);
         g_message_top += size.h + 6;
+    } else if (kind == 1 && att_count > 0) {
+        // User message with attachments: render attachment cards above the text bubble
+        double card_w = 160;
+        double card_h = 36;
+        double spacing = 6;
+        double total_attachments_h = att_count * card_h + (att_count - 1) * spacing;
+
+        // Text bubble below attachments
+        double bubble_w = size.w + 24;
+        if (bubble_w < 120) bubble_w = 120;
+        double bubble_h = size.h + 16;
+        double total_block_h = total_attachments_h + 8 + bubble_h;
+
+        // Container view or individual views aligned to the right
+        double right_x = WIDTH - 16;
+
+        // Add attachment cards stacked above
+        double current_y = g_message_top;
+        for (int i = 0; i < att_count; i++) {
+            double c_x = right_x - card_w;
+            void *card = make_view("NSBox", c_x, current_y, card_w, card_h);
+            set_long(card, "setBoxType:", 4);
+            set_long(card, "setTitlePosition:", 0);
+            MSG(void, double)(card, SEL_("setBorderWidth:"), 1);
+            MSG(void, double)(card, SEL_("setCornerRadius:"), 8);
+            MSG(void, UiSize)(card, SEL_("setContentViewMargins:"), (UiSize){0, 0});
+            set_object(card, "setFillColor:", color("unemphasizedSelectedContentBackgroundColor"));
+            set_object(card, "setBorderColor:", color("separatorColor"));
+
+            void *name_lbl = make_label(att_lines[i], 11);
+            set_object(name_lbl, "setTextColor:", color("labelColor"));
+            set_long(get(name_lbl, "cell"), "setLineBreakMode:", 5);
+            set_bool(name_lbl, "setUsesSingleLineMode:", 1);
+            set_frame(name_lbl, 10, (card_h - 16) / 2, card_w - 20, 16);
+            set_object(get(card, "contentView"), "addSubview:", name_lbl);
+
+            set_object(g_list, "addSubview:", card);
+            current_y += card_h + spacing;
+        }
+
+        // Add text bubble below attachments
+        double bubble_x = right_x - bubble_w;
+        void *bubble = make_view("NSBox", bubble_x, current_y + 2, bubble_w, bubble_h);
+        set_long(bubble, "setBoxType:", 4);
+        set_long(bubble, "setTitlePosition:", 0);
+        MSG(void, double)(bubble, SEL_("setBorderWidth:"), 0);
+        MSG(void, double)(bubble, SEL_("setCornerRadius:"), 12);
+        MSG(void, UiSize)(bubble, SEL_("setContentViewMargins:"), (UiSize){0, 0});
+        set_object(bubble, "setFillColor:", color("systemBlueColor"));
+        set_object(label, "setTextColor:", color("whiteColor"));
+
+        set_frame(label, 12, 8, size.w, size.h);
+        set_object(get(bubble, "contentView"), "addSubview:", label);
+        set_object(g_list, "addSubview:", bubble);
+
+        g_message_top += total_block_h + 18;
     } else {
-        double x = kind == 1 ? WIDTH - size.w - 44 : 16;
-        void *bubble = make_view("NSBox", x, g_message_top, size.w + 24, size.h + 16);
+        double bubble_w = size.w + 24;
+        double total_h = size.h;
+        double x = kind == 1 ? WIDTH - bubble_w - 16 : 16;
+        void *bubble = make_view("NSBox", x, g_message_top, bubble_w, total_h + 16);
         set_long(bubble, "setBoxType:", 4);
         set_long(bubble, "setTitlePosition:", 0);
         MSG(void, double)(bubble, SEL_("setBorderWidth:"), 0);
@@ -1364,10 +1638,11 @@ static void add_message(const char *text, int kind) {
         MSG(void, UiSize)(bubble, SEL_("setContentViewMargins:"), (UiSize){0, 0});
         set_object(bubble, "setFillColor:", color(kind == 1 ? "systemBlueColor" : "unemphasizedSelectedContentBackgroundColor"));
         if (kind != 3) set_object(label, "setTextColor:", color(kind == 1 ? "whiteColor" : "labelColor"));
+        
         set_frame(label, 12, 8, size.w, size.h);
         set_object(get(bubble, "contentView"), "addSubview:", label);
         set_object(g_list, "addSubview:", bubble);
-        g_message_top += size.h + 26;
+        g_message_top += total_h + 26;
     }
     scroll_to_end();
 }
@@ -1518,6 +1793,165 @@ static const char *grouped(long number, char *out, size_t size) {
     return out;
 }
 
+/* ---- Attachment chips, drag and drop ---- */
+
+static char *g_attached[MAX_ATTACHMENTS];
+static int g_attached_count = 0;
+static void *g_chips[MAX_ATTACHMENTS];
+static void *g_content;
+static void layout_input(void);
+
+static const char *file_name(const char *path) {
+    const char *slash = strrchr(path, '/');
+    return slash ? slash + 1 : path;
+}
+
+static void attach_path(const char *path) {
+    if (!path || !*path || path[strlen(path) - 1] == '/' || strchr(path, '\n')) return;
+    if (g_attached_count == MAX_ATTACHMENTS) return;
+    char copy[1024];
+    snprintf(copy, sizeof(copy), "%s", path);
+    /* screenshot thumbnails live in temporary folders that vanish, so keep our own copy */
+    if (strstr(path, "TemporaryItems") || strstr(path, "/var/folders/")) {
+        snprintf(copy, sizeof(copy), "/tmp/coworker-%d-%lld-%s", (int)getpid(), now_ms(), file_name(path));
+        FILE *in = fopen(path, "rb");
+        FILE *out = in ? fopen(copy, "wb") : NULL;
+        char chunk[8192];
+        size_t n;
+        while (out && (n = fread(chunk, 1, sizeof(chunk), in)) > 0) fwrite(chunk, 1, n, out);
+        if (in) fclose(in);
+        if (out) fclose(out);
+        else snprintf(copy, sizeof(copy), "%s", path);
+    }
+    for (int i = 0; i < g_attached_count; i++) {
+        if (strcmp(g_attached[i], copy) == 0) return;
+    }
+    g_attached[g_attached_count++] = strdup(copy);
+}
+
+/* Lay the attachment bubbles out as floating square-ish cards above the input box */
+static double show_chips(double bottom) {
+    for (int i = 0; i < MAX_ATTACHMENTS; i++) {
+        if (g_chips[i]) set_object(g_chips[i], "removeFromSuperview", NULL);
+        g_chips[i] = NULL;
+    }
+    if (g_attached_count == 0) return 0;
+
+    double x = 48, y = bottom;
+    double card_w = 110, card_h = 56;
+    double spacing = 8;
+
+    for (int i = 0; i < g_attached_count; i++) {
+        if (x + card_w > WIDTH - 16) {
+            x = 48;
+            y += card_h + spacing;
+        }
+        
+        // Create container NSBox for the floating card
+        void *card = make_view("NSBox", x, y, card_w, card_h);
+        set_long(card, "setBoxType:", 4);
+        set_long(card, "setTitlePosition:", 0);
+        MSG(void, double)(card, SEL_("setBorderWidth:"), 1);
+        MSG(void, double)(card, SEL_("setCornerRadius:"), 8);
+        MSG(void, UiSize)(card, SEL_("setContentViewMargins:"), (UiSize){0, 0});
+        set_object(card, "setFillColor:", color("unemphasizedSelectedContentBackgroundColor"));
+        set_object(card, "setBorderColor:", color("separatorColor"));
+
+        // File name label inside card
+        void *name_lbl = make_label(file_name(g_attached[i]), 11);
+        set_object(name_lbl, "setTextColor:", color("labelColor"));
+        set_long(get(name_lbl, "cell"), "setLineBreakMode:", 5);
+        set_bool(name_lbl, "setUsesSingleLineMode:", 1);
+        set_frame(name_lbl, 8, 8, card_w - 24, 16);
+        set_object(get(card, "contentView"), "addSubview:", name_lbl);
+
+        // Delete 'x' button
+        void *del_btn = make_button("\u00d7", g_controller, "removeAttachment:", card_w - 24, card_h - 24, 20, 20);
+        set_object(del_btn, "setFont:", font(14));
+        set_long(del_btn, "setTag:", i);
+        set_object(get(card, "contentView"), "addSubview:", del_btn);
+
+        set_object(g_content, "addSubview:", card);
+        g_chips[i] = card;
+        x += card_w + spacing;
+    }
+    return y - bottom + card_h + spacing;
+}
+
+static void clear_attachments(void) {
+    for (int i = 0; i < g_attached_count; i++) free(g_attached[i]);
+    g_attached_count = 0;
+}
+
+static void on_remove(void *self, void *command, void *sender) {
+    long index = MSG(long)(sender, SEL_("tag"));
+    if (index < 0 || index >= g_attached_count) return;
+    free(g_attached[index]);
+    memmove(g_attached + index, g_attached + index + 1, (g_attached_count - index - 1) * sizeof(char *));
+    g_attached_count--;
+    layout_input();
+}
+
+static void on_attach(void *self, void *command, void *sender) {
+    void *panel = get(CLS("NSOpenPanel"), "openPanel");
+    set_bool(panel, "setAllowsMultipleSelection:", 1);
+    set_bool(panel, "setCanChooseDirectories:", 0);
+    if (MSG(long)(panel, SEL_("runModal")) != 1) return;
+    void *urls = get(panel, "URLs");
+    for (long i = 0; i < MSG(long)(urls, SEL_("count")); i++) {
+        void *path = get(MSG(void *, long)(urls, SEL_("objectAtIndex:"), i), "path");
+        attach_path(MSG(const char *)(path, SEL_("UTF8String")));
+    }
+    layout_input();
+}
+
+static unsigned long on_drag_entered(void *self, void *command, void *info) { return 1; /* copy */ }
+
+static signed char on_drop(void *self, void *command, void *info) {
+    void *board = get(info, "draggingPasteboard");
+    int before = g_attached_count;
+    void *paths = MSG(void *, void *)(board, SEL_("propertyListForType:"), string("NSFilenamesPboardType"));
+    for (long i = 0; paths && i < MSG(long)(paths, SEL_("count")); i++) {
+        void *path = MSG(void *, long)(paths, SEL_("objectAtIndex:"), i);
+        attach_path(MSG(const char *)(path, SEL_("UTF8String")));
+    }
+    if (!paths) {
+        void *url = MSG(void *, void *)(board, SEL_("stringForType:"), string("public.file-url"));
+        if (url) {
+            void *parsed = MSG(void *, void *)(CLS("NSURL"), SEL_("URLWithString:"), url);
+            if (parsed) attach_path(MSG(const char *)(get(parsed, "path"), SEL_("UTF8String")));
+        }
+    }
+    /* some screenshot drags carry only the picture itself */
+    if (g_attached_count == before) {
+        void *data = MSG(void *, void *)(board, SEL_("dataForType:"), string("public.png"));
+        if (!data) {
+            void *tiff = MSG(void *, void *)(board, SEL_("dataForType:"), string("public.tiff"));
+            if (tiff) {
+                void *picture = MSG(void *, void *)(CLS("NSBitmapImageRep"), SEL_("imageRepWithData:"), tiff);
+                if (picture) {
+                    data = MSG(void *, unsigned long, void *)(picture, SEL_("representationUsingType:properties:"),
+                                                              4, get(CLS("NSDictionary"), "dictionary"));
+                }
+            }
+        }
+        if (data) {
+            char path[256];
+            snprintf(path, sizeof(path), "/tmp/coworker-%d-%lld-screenshot.png", (int)getpid(), now_ms());
+            if (MSG(signed char, void *, signed char)(data, SEL_("writeToFile:atomically:"), string(path), 1)) {
+                attach_path(path);
+            }
+        }
+    }
+    layout_input();
+    return g_attached_count > before;
+}
+
+/* Stops the text box claiming file drags, so they reach the window */
+static void on_input_drag_types(void *self, void *command) {
+    set_object(self, "unregisterDraggedTypes", NULL);
+}
+
 /* Grow the input up to four lines and give the rest of the window to the messages */
 static void layout_input(void) {
     const char *text = MSG(const char *)(get(g_input, "string"), SEL_("UTF8String"));
@@ -1530,8 +1964,11 @@ static void layout_input(void) {
     if (height > 72) height = 72;
     double status_y = 12 + height + 14 + 7;
     double list_y = status_y + 23;
+    double chips = show_chips(status_y - 3);
+    status_y += chips;
+    list_y += chips;
     g_list_height = HEIGHT - 36 - list_y;
-    set_frame(g_input_box, 12, 12, INPUT_TEXT_WIDTH + 14, height + 14);
+    set_frame(g_input_box, 48, 12, INPUT_TEXT_WIDTH + 14, height + 14);
     set_frame(g_input_scroll, 7, 7, INPUT_TEXT_WIDTH, height);
     set_frame(g_spinner, 16, status_y, 16, 16);
     set_frame(g_status, 38, status_y, WIDTH - 54, 16);
@@ -1688,7 +2125,7 @@ static void conclude_turn(int code, int stopped) {
     if (stopped) problem = "Cancelled";
     else if (code != 0) problem = g_error[0] ? g_error : "Request process failed";
     else if (strstr(g_output.data, "[PATCH ERROR]")) problem = "Patch did not apply";
-    else if (strstr(g_output.data, "[TRUNCATED]")) problem = "Cut off at 8,192 tokens";
+    else if (strstr(g_output.data, "[TRUNCATED]")) problem = "Cut off at the output limit";
     set_running(0);
     remember_turn(code, stopped);
     /* a failed request gets only the divider; a finished one also shows what it did */
@@ -1809,10 +2246,30 @@ static void send_or_stop(void) {
     char *text = trim_whitespace_copy(MSG(const char *)(get(g_input, "string"), SEL_("UTF8String")));
     const char *model = selected_model();
     char key[512];
+    if (!*text && g_attached_count) {
+        free(text);
+        text = strdup("Describe the attached files.");
+    }
     if (*text && (load_key(provider_for_model(model), key, sizeof(key)) || prompt_for_key())) {
-        add_message(text, 1);
+        Buffer shown, paths;
+        buf_init(&shown, strlen(text) + 256);
+        buf_init(&paths, 1024);
+        buf_append(&shown, text, strlen(text));
+        for (int i = 0; i < g_attached_count; i++) {
+            const char *name = file_name(g_attached[i]);
+            buf_append(&shown, "\n\U0001F4CE ", strlen("\n\U0001F4CE "));
+            buf_append(&shown, name, strlen(name));
+            buf_append(&paths, g_attached[i], strlen(g_attached[i]));
+            buf_append(&paths, "\n", 1);
+        }
+        if (g_attached_count) setenv("COWORKER_ATTACHMENTS", paths.data, 1);
+        else unsetenv("COWORKER_ATTACHMENTS");
+        add_message(shown.data, 1);
         free(g_last_message);
-        g_last_message = strdup(text);
+        g_last_message = strdup(shown.data);
+        free(shown.data);
+        free(paths.data);
+        clear_attachments();
         set_object(g_input, "setString:", string(""));
         layout_input();
         g_output.len = 0;
@@ -1838,12 +2295,6 @@ static void send_or_stop(void) {
 static void on_send(void *self, void *command, void *sender) { send_or_stop(); }
 static void on_keys(void *self, void *command, void *sender) { prompt_for_key(); }
 static char g_folder_path[1024];
-static double g_link_width = 0;
-/* AppKit calls this to ask which cursor the folder link wants */
-static void on_link_cursor(void *self, void *command) {
-    MSG(void, UiRect, void *)(self, SEL_("addCursorRect:cursor:"), (UiRect){0, 0, g_link_width, 18},
-                              get(CLS("NSCursor"), "pointingHandCursor"));
-}
 static void on_open_folder(void *self, void *command, void *sender) {
     /* no shell involved, so spaces and quotes in the path need no escaping */
     void *workspace = get(CLS("NSWorkspace"), "sharedWorkspace");
@@ -1876,8 +2327,9 @@ static int load_cocoa(void) {
     *(void **)&new_class = dlsym(objc, "objc_allocateClassPair");
     *(void **)&add_method = dlsym(objc, "class_addMethod");
     *(void **)&register_class = dlsym(objc, "objc_registerClassPair");
+    *(void **)&set_object_class = dlsym(objc, "object_setClass");
     msg_send = dlsym(objc, "objc_msgSend");
-    return get_class && get_selector && new_class && add_method && register_class && msg_send;
+    return get_class && get_selector && new_class && add_method && register_class && set_object_class && msg_send;
 }
 
 static int run_native_window(const char *exe_path, const char *folder) {
@@ -1901,7 +2353,19 @@ static int run_native_window(const char *exe_path, const char *folder) {
     void *link = new_class(CLS("NSButton"), "LinkButton", 0);
     add_method(link, SEL_("resetCursorRects"), (void (*)(void))on_link_cursor, "v@:");
     register_class(link);
+    void *button_class = new_class(CLS("NSButton"), "PointerButton", 0);
+    add_method(button_class, SEL_("resetCursorRects"), (void (*)(void))on_link_cursor, "v@:");
+    register_class(button_class);
+    void *drop = new_class(CLS("NSView"), "DropView", 0);
+    add_method(drop, SEL_("draggingEntered:"), (void (*)(void))on_drag_entered, "Q@:@");
+    add_method(drop, SEL_("performDragOperation:"), (void (*)(void))on_drop, "c@:@");
+    register_class(drop);
+    void *text_box = new_class(CLS("NSTextView"), "PromptTextView", 0);
+    add_method(text_box, SEL_("updateDragTypeRegistration"), (void (*)(void))on_input_drag_types, "v@:");
+    register_class(text_box);
     void *type = new_class(CLS("NSObject"), "ChatController", 0);
+    add_method(type, SEL_("attach:"), (void (*)(void))on_attach, "v@:@");
+    add_method(type, SEL_("removeAttachment:"), (void (*)(void))on_remove, "v@:@");
     add_method(type, SEL_("send:"), (void (*)(void))on_send, "v@:@");
     add_method(type, SEL_("showKeys:"), (void (*)(void))on_keys, "v@:@");
     add_method(type, SEL_("openFolder:"), (void (*)(void))on_open_folder, "v@:@");
@@ -1931,7 +2395,16 @@ static int run_native_window(const char *exe_path, const char *folder) {
     set_object(window, "setTitle:", string("Worker"));
     set_object(window, "setDelegate:", g_controller);
     get(window, "center");
-    void *content = get(window, "contentView");
+    void *content = make_view("DropView", 0, 0, WIDTH, HEIGHT);
+    set_object(window, "setContentView:", content);
+    g_content = content;
+    void *types[] = {string("NSFilenamesPboardType"), string("public.file-url"),
+                     string("public.png"), string("public.tiff")};
+    set_object(content, "registerForDraggedTypes:",
+               MSG(void *, void **, unsigned long)(CLS("NSArray"), SEL_("arrayWithObjects:count:"), types, 4));
+    void *attach_btn = make_button("+", g_controller, "attach:", 10, 12, 32, 32);
+    set_object_class(attach_btn, CLS("PointerButton"));
+    set_object(content, "addSubview:", attach_btn);
 
     void *header = make_label("Working in ", 12);
     set_object(header, "setTextColor:", color("secondaryLabelColor"));
@@ -1973,7 +2446,7 @@ static int run_native_window(const char *exe_path, const char *folder) {
     g_status = make_label("Ready", 11);
     set_object(g_status, "setTextColor:", color("secondaryLabelColor"));
 
-    g_input_box = make_view("NSBox", 12, 12, 244, 32);
+    g_input_box = make_view("NSBox", 48, 12, INPUT_TEXT_WIDTH + 14, 32);
     set_long(g_input_box, "setBoxType:", 4);
     set_long(g_input_box, "setTitlePosition:", 0);
     MSG(void, double)(g_input_box, SEL_("setCornerRadius:"), 10);
@@ -1982,7 +2455,7 @@ static int run_native_window(const char *exe_path, const char *folder) {
     set_object(g_input_box, "setFillColor:", color("textBackgroundColor"));
     g_input_scroll = make_view("NSScrollView", 7, 7, INPUT_TEXT_WIDTH, 18);
     set_bool(g_input_scroll, "setDrawsBackground:", 0);
-    g_input = make_view("NSTextView", 0, 0, INPUT_TEXT_WIDTH, 18);
+    g_input = make_view("PromptTextView", 0, 0, INPUT_TEXT_WIDTH, 18);
     set_object(g_input, "setFont:", font(14));
     set_bool(g_input, "setRichText:", 0);
     set_bool(g_input, "setDrawsBackground:", 0);
@@ -2178,6 +2651,13 @@ int main(int argc, char **argv) {
     buf_init(&ctx, MAX_CONTEXT);
     collect_files(".", &ctx);
 
+    char only_file[512] = "";
+    ProjectFiles all;
+    pf_init(&all, 32);
+    scan_files_meta(".", &all);
+    if (all.count == 1) snprintf(only_file, sizeof(only_file), "%s", all.entries[0].path);
+    free(all.entries);
+
     char spec[600] = "";
 
     if (ctx.len > 4096) {
@@ -2260,6 +2740,8 @@ int main(int argc, char **argv) {
                 printf("[SCOUT: %s]\n[SPEC: %s]\n", selected ? names.data : "no match, sending all files",
                        is_question(instruction_buf) ? "" : spec);
                 fflush(stdout);
+                if (selected == 1) snprintf(only_file, sizeof(only_file), "%s", names.data);
+                else if (selected > 1) only_file[0] = '\0';
                 free(names.data);
                 if (target_ctx.len > 0) {
                     free(ctx.data);
@@ -2299,6 +2781,8 @@ int main(int argc, char **argv) {
         buf_append(&user_msg, "\nSCOUT SPEC:\n", strlen("\nSCOUT SPEC:\n"));
         buf_append(&user_msg, spec, strlen(spec));
     }
+    load_attachments(&user_msg);
+    g_send_images = 1;
     if (g_cancel_requested) return 130;
 
     int truncated = 0;
@@ -2315,42 +2799,15 @@ int main(int argc, char **argv) {
         printf("\n\x1e[PROSE]\n%s\n\x1e[/PROSE]\n", reply);
         fflush(stdout);
     } else {
-        Buffer prose;
-        buf_init(&prose, strlen(reply) + 1);
-        const char *p = reply;
-        while (*p) {
-            const char *end = NULL;
-            int line_start = at_line_start(reply, p);
-            if (line_start && strncmp(p, "<CREATE path=", 13) == 0) {
-                if ((end = strstr(p, "</CREATE>")) != NULL) end += 9;
-            } else if (line_start && strncmp(p, "<PATCH path=", 12) == 0) {
-                /* the code being patched may itself contain "</PATCH>", so find REPLACE first */
-                if ((end = strstr(p, "\n>>>>>>> REPLACE")) != NULL) {
-                    end += 16;
-                    const char *tail = json_space(end);
-                    if (strncmp(tail, "</PATCH>", 8) == 0) end = tail + 8;
-                }
-            } else if (line_start && strncmp(p, "<DELETE path=", 13) == 0) {
-                if ((end = strchr(p, '>')) != NULL) end += 1;
-                if (end && strncmp(json_space(end), "</DELETE>", 9) == 0) end = json_space(end) + 9;
-            }
-            if (end) {
-                p = end;
-            } else {
-                buf_append(&prose, p, 1);
-                p++;
-            }
-        }
-        char *cleaned = trim_whitespace_copy(prose.data);
+        char *cleaned = extract_prose(reply);
         int has_prose = cleaned && cleaned[0] != '\0';
         if (has_prose) {
             printf("\n\x1e[PROSE]\n%s\n\x1e[/PROSE]\n", cleaned);
             fflush(stdout);
         }
         free(cleaned);
-        free(prose.data);
 
-        if (apply_actions(reply) == 0 && !has_prose) {
+        if (apply_actions(reply, only_file) == 0 && !has_prose) {
             printf("[NO ACTIONS PARSED] Raw model reply:\n%s\n", reply);
         }
     }
