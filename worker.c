@@ -5,13 +5,22 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <signal.h>
+#include <sys/wait.h>
+#include <dlfcn.h>
+#include <pthread.h>
+#include <spawn.h>
+#include <dispatch/dispatch.h>
+#include <sys/time.h>
 #include <mach-o/dyld.h>
 #include <curl/curl.h>
 
 #define MAX_CONTEXT (256 * 1024)
 #define MAX_RESP    (512 * 1024)
-#define DEFAULT_MODEL "gemini-3.8-flash"
+#define DEFAULT_MODEL "gemini-3.5-flash-lite"
 #define SCOUT_GEMINI_MODEL "gemini-3.5-flash-lite"
+
+extern char **environ;
 
 typedef struct {
     char *data;
@@ -34,12 +43,6 @@ static void buf_append(Buffer *b, const char *str, size_t n) {
     memcpy(b->data + b->len, str, n);
     b->len += n;
     b->data[b->len] = '\0';
-}
-
-static size_t write_cb(void *ptr, size_t size, size_t nmemb, void *userdata) {
-    size_t total = size * nmemb;
-    buf_append((Buffer *)userdata, (const char *)ptr, total);
-    return total;
 }
 
 /* Escape a C string into a valid JSON string literal (with quotes) */
@@ -233,30 +236,29 @@ static int clean_key(const char *raw, char *key, size_t size) {
     return 1;
 }
 
-/* The saved file wins over the environment, so a key entered in the app takes effect */
-static int load_key(Provider provider, char *key, size_t size) {
+static int read_key_file(Provider provider, char *key, size_t size) {
     char path[1024];
     char raw[1024] = {0};
-    if (key_path(provider, path, sizeof(path))) {
-        FILE *f = fopen(path, "r");
-        if (f) {
-            size_t n = fread(raw, 1, sizeof(raw) - 1, f);
-            raw[n] = '\0';
-            fclose(f);
-            if (clean_key(raw, key, size)) return 1;
-        }
-    }
+    if (!key_path(provider, path, sizeof(path))) return 0;
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    size_t n = fread(raw, 1, sizeof(raw) - 1, f);
+    raw[n] = '\0';
+    fclose(f);
+    return clean_key(raw, key, size);
+}
+
+/* The saved file wins over the environment, so a key entered in the app takes effect */
+static int load_key(Provider provider, char *key, size_t size) {
+    if (read_key_file(provider, key, size)) return 1;
     const char *env = getenv(provider == PROVIDER_GEMINI ? "GEMINI_API_KEY" : "OPENROUTER_API_KEY");
     return env && clean_key(env, key, size);
 }
 
-/* Reads the key from stdin and writes it with mode 0600 */
-static int save_key(Provider provider) {
-    char raw[1024] = {0};
+/* Writes the key with mode 0600 */
+static int write_key(Provider provider, const char *raw) {
     char key[512];
     char path[1024];
-    size_t n = fread(raw, 1, sizeof(raw) - 1, stdin);
-    raw[n] = '\0';
     if (!clean_key(raw, key, sizeof(key)) || !key_path(provider, path, sizeof(path))) return 0;
 
     int fd = open(path, O_WRONLY | O_CREAT, 0600);
@@ -267,21 +269,168 @@ static int save_key(Provider provider) {
     return close(fd) == 0 && ok;
 }
 
-/* One request to either provider. Returns the reply text, or NULL after printing why. */
-static char *call_model(const char *model, const char *api_key, const char *system_text,
-                        const char *user_text, int max_tokens,
-                        int *prompt_tokens, int *completion_tokens) {
-    Provider provider = provider_for_model(model);
+/* ---- Streaming, cancellation and the request itself ---- */
+
+/* Set by SIGTERM, which the window sends when Stop is pressed */
+volatile int g_cancel_requested = 0;
+
+static const char *g_via_model = NULL; /* set while a failover model is in use */
+
+static void request_cancel(int signal_number) {
+    (void)signal_number;
+    g_cancel_requested = 1;
+}
+
+typedef struct {
+    Provider provider;
+    int streaming;
+    Buffer raw;      /* every byte received, for plain JSON and error bodies */
+    Buffer line;     /* the SSE line still being received */
+    Buffer reply;    /* decoded model text */
+    int finished;    /* the model reported that it stopped normally or hit a limit */
+    int failed;      /* the stream carried an error event */
+    int prompt_tokens;
+    int completion_tokens;
+    size_t total_rx_bytes;
+    int error_code;  /* HTTP-style code from an error event inside a 200 stream */
+    long long last_status_ms;
+} Stream;
+
+static long long now_ms(void) {
+    struct timeval now;
+    gettimeofday(&now, NULL);
+    return (long long)now.tv_sec * 1000 + now.tv_usec / 1000;
+}
+
+/* The window reads these lines and shows the latest one in its status bar */
+static void print_status(const char *text) {
+    printf("[STATUS: %s]\n", text);
+    fflush(stdout);
+}
+
+/* Pull text, token counts and finish state out of one response or one SSE event */
+static void read_response_json(Stream *stream, const char *json) {
+    const char *usage, *prompt, *completion, *reason;
+    const char *error = json_get(json, "error");
+    if (error) {
+        stream->failed = 1;
+        stream->error_code = json_int(json_get(error, "code"));
+    }
+
+    if (stream->provider == PROVIDER_GEMINI) {
+        const char *candidate = json_item(json_get(json, "candidates"), 0);
+        const char *parts = json_get(json_get(candidate, "content"), "parts");
+        const char *part;
+        for (int i = 0; (part = json_item(parts, i)) != NULL; i++) {
+            const char *thought = json_get(part, "thought");
+            if (thought && strncmp(thought, "true", 4) == 0) continue;
+            json_decode_append(&stream->reply, json_get(part, "text"));
+        }
+        reason = json_get(candidate, "finishReason");
+        usage = json_get(json, "usageMetadata");
+        prompt = json_get(usage, "promptTokenCount");
+        completion = json_get(usage, "candidatesTokenCount");
+    } else {
+        const char *choice = json_item(json_get(json, "choices"), 0);
+        const char *message = json_get(choice, stream->streaming ? "delta" : "message");
+        json_decode_append(&stream->reply, json_get(message, "content"));
+        reason = json_get(choice, "finish_reason");
+        usage = json_get(json, "usage");
+        prompt = json_get(usage, "prompt_tokens");
+        completion = json_get(usage, "completion_tokens");
+    }
+
+    if (reason && *reason == '"') {
+        if (strncmp(reason, "\"error\"", 7) == 0) stream->failed = 1;
+        else stream->finished = 1;
+    }
+    if (prompt) stream->prompt_tokens = json_int(prompt);
+    if (completion) stream->completion_tokens = json_int(completion);
+}
+
+/* Handle one complete SSE line; comments and "data: [DONE]" are ignored */
+static void read_sse_line(Stream *stream) {
+    const char *text = stream->line.data;
+    if (strncmp(text, "data:", 5) == 0) {
+        text = json_space(text + 5);
+        if (*text == '{') read_response_json(stream, text);
+    }
+    stream->line.len = 0;
+    stream->line.data[0] = '\0';
+}
+
+static void print_progress(Stream *stream) {
+    char status[192];
+    snprintf(status, sizeof(status), "%s %.1f KB%s%s",
+             stream->streaming ? "Streaming..." : "Working (non-streaming)...",
+             stream->total_rx_bytes / 1024.0,
+             g_via_model ? " via " : "", g_via_model ? g_via_model : "");
+    print_status(status);
+    stream->last_status_ms = now_ms();
+}
+
+static size_t write_cb(void *ptr, size_t size, size_t nmemb, void *userdata) {
+    Stream *stream = userdata;
+    size_t total = size * nmemb;
+    const char *bytes = ptr;
+    stream->total_rx_bytes += total;
+    buf_append(&stream->raw, bytes, total);
+
+    if (stream->streaming) {
+        for (size_t i = 0; i < total; i++) {
+            if (bytes[i] == '\n') read_sse_line(stream);
+            else if (bytes[i] != '\r') buf_append(&stream->line, bytes + i, 1);
+        }
+    }
+
+    if (now_ms() - stream->last_status_ms >= 150) print_progress(stream);
+    return total;
+}
+
+static int progress_cb(void *data, curl_off_t dl_total, curl_off_t dl_now,
+                       curl_off_t ul_total, curl_off_t ul_now) {
+    (void)data; (void)dl_total; (void)dl_now; (void)ul_total; (void)ul_now;
+    return g_cancel_requested; /* non-zero aborts the transfer */
+}
+
+/* One HTTP attempt. Fills stream and returns curl's result. */
+/* Like curl_easy_perform, but wakes at least every 100 ms to notice Stop */
+static CURLcode perform_cancellable(CURL *curl) {
+    CURLM *multi = curl_multi_init();
+    if (!multi) return curl_easy_perform(curl);
+    curl_multi_add_handle(multi, curl);
+
+    CURLcode result = CURLE_ABORTED_BY_CALLBACK;
+    int running = 1;
+    while (running && !g_cancel_requested) {
+        if (curl_multi_perform(multi, &running) != CURLM_OK) break;
+        if (!running) break;
+        int ready = 0;
+        curl_multi_wait(multi, NULL, 0, 100, &ready);
+        if (ready == 0) usleep(20000); /* curl may return at once with nothing to watch */
+    }
+
+    int remaining = 0;
+    CURLMsg *message;
+    while ((message = curl_multi_info_read(multi, &remaining)) != NULL) {
+        if (message->msg == CURLMSG_DONE) result = message->data.result;
+    }
+    curl_multi_remove_handle(multi, curl);
+    curl_multi_cleanup(multi);
+    return result;
+}
+
+static CURLcode perform_request(const char *model, const char *api_key, const char *system_text,
+                                const char *user_text, int max_tokens, Stream *stream, long *http_status) {
     char url[512];
     char auth[640];
-
     Buffer payload;
     buf_init(&payload, strlen(user_text) + 4096);
 
 #define APPEND(text) buf_append(&payload, text, strlen(text))
-    if (provider == PROVIDER_GEMINI) {
-        snprintf(url, sizeof(url),
-                 "https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent", model);
+    if (stream->provider == PROVIDER_GEMINI) {
+        snprintf(url, sizeof(url), "https://generativelanguage.googleapis.com/v1beta/models/%s:%s",
+                 model, stream->streaming ? "streamGenerateContent?alt=sse" : "generateContent");
         snprintf(auth, sizeof(auth), "x-goog-api-key: %s", api_key);
         char limit[64];
         snprintf(limit, sizeof(limit), "%d", max_tokens);
@@ -302,12 +451,10 @@ static char *call_model(const char *model, const char *api_key, const char *syst
         json_escape_append(&payload, system_text);
         APPEND("},{\"role\":\"user\",\"content\":");
         json_escape_append(&payload, user_text);
-        APPEND("}]}");
+        APPEND("}],\"stream\":");
+        APPEND(stream->streaming ? "true,\"stream_options\":{\"include_usage\":true}}" : "false}");
     }
 #undef APPEND
-
-    Buffer resp;
-    buf_init(&resp, MAX_RESP);
 
     CURL *curl = curl_easy_init();
     struct curl_slist *headers = curl_slist_append(NULL, "Content-Type: application/json");
@@ -316,56 +463,127 @@ static char *call_model(const char *model, const char *api_key, const char *syst
     curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
     curl_easy_setopt(curl, CURLOPT_POSTFIELDS, payload.data);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_cb);
-    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &resp);
-    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 600L);
-    CURLcode result = curl_easy_perform(curl);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, stream);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 15L);
+    curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 10L);
+    curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, stream->streaming ? 45L : 150L);
+    curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+    curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, progress_cb);
+    CURLcode result = perform_cancellable(curl);
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, http_status);
     curl_slist_free_all(headers);
     curl_easy_cleanup(curl);
-
-    Buffer reply;
-    buf_init(&reply, 16384);
-    int found = 0;
-
-    if (result != CURLE_OK) {
-        fprintf(stderr, "Network error: %s\n", curl_easy_strerror(result));
-    } else if (provider == PROVIDER_GEMINI) {
-        const char *candidate = json_item(json_get(resp.data, "candidates"), 0);
-        const char *parts = json_get(json_get(candidate, "content"), "parts");
-        const char *part;
-        for (int i = 0; (part = json_item(parts, i)) != NULL; i++) {
-            const char *thought = json_get(part, "thought");
-            if (thought && strncmp(thought, "true", 4) == 0) continue;
-            if (json_decode_append(&reply, json_get(part, "text"))) found = 1;
-        }
-        const char *usage = json_get(resp.data, "usageMetadata");
-        if (prompt_tokens) *prompt_tokens = json_int(json_get(usage, "promptTokenCount"));
-        if (completion_tokens) *completion_tokens = json_int(json_get(usage, "candidatesTokenCount"));
-    } else {
-        const char *choice = json_item(json_get(resp.data, "choices"), 0);
-        found = json_decode_append(&reply, json_get(json_get(choice, "message"), "content"));
-        const char *usage = json_get(resp.data, "usage");
-        if (prompt_tokens) *prompt_tokens = json_int(json_get(usage, "prompt_tokens"));
-        if (completion_tokens) *completion_tokens = json_int(json_get(usage, "completion_tokens"));
-    }
-
-    if (result == CURLE_OK && !found) {
-        Buffer message;
-        buf_init(&message, 512);
-        if (json_decode_append(&message, json_get(json_get(resp.data, "error"), "message"))) {
-            fprintf(stderr, "API error from %s: %s\n", model, message.data);
-        } else {
-            fprintf(stderr, "Unexpected response from %s:\n%s\n", model, resp.data);
-        }
-        free(message.data);
-    }
-
-    free(resp.data);
     free(payload.data);
-    if (!found) {
-        free(reply.data);
-        return NULL;
+    return result;
+}
+
+/* One model: stream, then plain. busy is set to 429 or 503 so the caller can switch models. */
+static char *call_one_model(const char *model, const char *api_key, const char *system_text,
+                        const char *user_text, int max_tokens,
+                        int *prompt_tokens, int *completion_tokens, long *busy) {
+    *busy = 0;
+    for (int streaming = 1; streaming >= 0 && !g_cancel_requested; streaming--) {
+        Stream stream = {0};
+        stream.provider = provider_for_model(model);
+        stream.streaming = streaming;
+        buf_init(&stream.raw, 16384);
+        buf_init(&stream.line, 4096);
+        buf_init(&stream.reply, 16384);
+
+        print_progress(&stream);
+        long http_status = 0;
+        CURLcode result = perform_request(model, api_key, system_text, user_text, max_tokens,
+                                          &stream, &http_status);
+        if (streaming && stream.line.len > 0) read_sse_line(&stream);
+        if (!streaming && result == CURLE_OK) read_response_json(&stream, stream.raw.data);
+
+        /* A cut-off stream is never used: applying half a reply could damage files */
+        int ok = result == CURLE_OK && http_status < 400 && !stream.failed &&
+                 stream.reply.len > 0 && (!streaming || stream.finished);
+        if (!ok && !g_cancel_requested) {
+            long code = http_status >= 400 ? http_status : stream.error_code;
+            if (code == 429 || code == 503) *busy = code;
+        }
+        /* A plain retry cannot fix a bad key or a busy model */
+        int final = *busy || !streaming || http_status == 401 || http_status == 403;
+
+        if (!ok && final && !*busy && !g_cancel_requested) {
+            Buffer message;
+            buf_init(&message, 512);
+            if (json_decode_append(&message, json_get(json_get(stream.raw.data, "error"), "message"))) {
+                fprintf(stderr, "API error %ld from %s: %s\n", http_status, model, message.data);
+            } else if (result != CURLE_OK) {
+                fprintf(stderr, "Network error from %s: %s\n", model, curl_easy_strerror(result));
+            } else {
+                fprintf(stderr, "Unexpected response %ld from %s:\n%.2000s\n", http_status, model, stream.raw.data);
+            }
+            free(message.data);
+        }
+
+        free(stream.raw.data);
+        free(stream.line.data);
+        if (ok && !g_cancel_requested) {
+            if (prompt_tokens) *prompt_tokens = stream.prompt_tokens;
+            if (completion_tokens) *completion_tokens = stream.completion_tokens;
+            return stream.reply.data;
+        }
+        free(stream.reply.data);
+        if (final) break;
     }
-    return reply.data;
+    return NULL;
+}
+
+static const char *FAILOVER_MODELS[] = {
+    "gemini-3.5-flash-lite",
+    "nvidia/nemotron-3-ultra-550b-a55b:free",
+    "google/gemma-4-31b-it:free",
+    "z-ai/glm-5.3:free",
+    "openrouter/free"
+};
+#define FAILOVER_COUNT ((int)(sizeof(FAILOVER_MODELS) / sizeof(FAILOVER_MODELS[0])))
+
+/* Try the chosen model, then each other model with a key, moving on only for 429 or 503.
+   used_model receives the model that answered. */
+static char *call_model(const char *model, const char *system_text, const char *user_text,
+                        int max_tokens, int *prompt_tokens, int *completion_tokens,
+                        const char **used_model) {
+    static int busy_models = 0; /* remembered between the scout and main requests */
+
+    int start = -1;
+    for (int i = 0; i < FAILOVER_COUNT; i++) {
+        if (strcmp(model, FAILOVER_MODELS[i]) == 0) start = i;
+    }
+
+    long busy = 0;
+    /* step 0 is the chosen model; the rest continue round the list from it */
+    for (int step = 0; step <= FAILOVER_COUNT && !g_cancel_requested; step++) {
+        int index = step == 0 ? start : (start + step) % FAILOVER_COUNT;
+        if (step > 0 && index == start) continue;
+        const char *candidate = step == 0 ? model : FAILOVER_MODELS[index];
+        if (index >= 0 && (busy_models & (1 << index))) continue;
+
+        char api_key[512];
+        if (!load_key(provider_for_model(candidate), api_key, sizeof(api_key))) continue;
+
+        g_via_model = step == 0 ? NULL : candidate;
+        char *reply = call_one_model(candidate, api_key, system_text, user_text, max_tokens,
+                                     prompt_tokens, completion_tokens, &busy);
+        if (reply) {
+            if (used_model) *used_model = candidate;
+            return reply;
+        }
+        if (!busy) return NULL; /* any other failure was already printed */
+
+        if (index >= 0) busy_models |= 1 << index;
+        char status[192];
+        snprintf(status, sizeof(status), "%s is busy (%ld), switching model...", candidate, busy);
+        print_status(status);
+    }
+
+    if (!g_cancel_requested) {
+        fprintf(stderr, "Every model with a saved key is busy (429/503). Try again shortly.\n");
+    }
+    return NULL;
 }
 
 static int is_code_file(const char *name) {
@@ -785,368 +1003,490 @@ static int apply_actions(const char *reply) {
     return count;
 }
 
-/* Chat window, run by macOS's built-in JavaScript for Automation */
-static const char *CHAT_UI =
-    "ObjC.import('Cocoa')\n"
-    "\n"
-    "function run(argv) {\n"
-    "	let executablePath = argv[0]\n"
-    "	let folderName = argv[1]\n"
-    "	let width = 560\n"
-    "	let height = 600\n"
-    "	let headerHeight = 36\n"
-    "	let statusHeight = 26\n"
-    "	let lineHeight = 18\n"
-    "	let maxLines = 4\n"
-    "	let messageTop = 12\n"
-    "	let task = null\n"
-    "	let outputPath = ''\n"
-    "	let startTime = 0\n"
-    "	let activeModel = null\n"
-    "	let scoutShown = false\n"
-    "\n"
-    "	let models = [\n"
-    "		{ title: 'Gemini 3.8 Flash', id: 'gemini-3.8-flash', provider: 'gemini' },\n"
-    "		{ title: 'Gemini 3.5 Flash-Lite', id: 'gemini-3.5-flash-lite', provider: 'gemini' },\n"
-    "		{ title: 'OpenRouter Free', id: 'openrouter/free', provider: 'openrouter' },\n"
-    "		{ title: 'Qwen3 Coder (Free)', id: 'qwen/qwen3-coder:free', provider: 'openrouter' }\n"
-    "	]\n"
-    "\n"
-    "	let app = $.NSApplication.sharedApplication\n"
-    "	app.setActivationPolicy($.NSApplicationActivationPolicyAccessory)\n"
-    "\n"
-    "	// Edit menu, so copy and paste shortcuts work\n"
-    "	let mainMenu = $.NSMenu.alloc.init\n"
-    "	let editItem = $.NSMenuItem.alloc.init\n"
-    "	let editMenu = $.NSMenu.alloc.initWithTitle('Edit')\n"
-    "	let shortcuts = [['Undo', 'undo:', 'z'], ['Cut', 'cut:', 'x'], ['Copy', 'copy:', 'c'], ['Paste', 'paste:', 'v'], ['Select All', 'selectAll:', 'a'], ['Close', 'performClose:', 'w'], ['Quit', 'terminate:', 'q']]\n"
-    "	shortcuts.forEach(([title, action, key]) => editMenu.addItemWithTitleActionKeyEquivalent(title, action, key))\n"
-    "	editItem.setSubmenu(editMenu)\n"
-    "	mainMenu.addItem(editItem)\n"
-    "	app.setMainMenu(mainMenu)\n"
-    "\n"
-    "	let window = $.NSWindow.alloc.initWithContentRectStyleMaskBackingDefer($.NSMakeRect(0, 0, width, height), 7, 2, false)\n"
-    "	window.setTitle('Coworker AI')\n"
-    "	window.center\n"
-    "	let content = window.contentView\n"
-    "\n"
-    "	let makeLabel = (text, size) => {\n"
-    "		let label = $.NSTextField.wrappingLabelWithString(text)\n"
-    "		label.setFont($.NSFont.systemFontOfSize(size))\n"
-    "		return label\n"
-    "	}\n"
-    "\n"
-    "	let header = makeLabel('Working in ' + folderName, 12)\n"
-    "	header.setTextColor($.NSColor.secondaryLabelColor)\n"
-    "	header.setFrame($.NSMakeRect(16, height - 28, width - 100, 18))\n"
-    "	content.addSubview(header)\n"
-    "\n"
-    "	ObjC.registerSubclass({\n"
-    "		name: 'FlippedView',\n"
-    "		superclass: 'NSView',\n"
-    "		methods: {\n"
-    "			'isFlipped': {\n"
-    "				types: ['bool', []],\n"
-    "				implementation: () => true\n"
-    "			}\n"
-    "		}\n"
-    "	})\n"
-    "\n"
-    "	let messageScroll = $.NSScrollView.alloc.initWithFrame($.NSMakeRect(0, 0, width, 100))\n"
-    "	messageScroll.setHasVerticalScroller(true)\n"
-    "	messageScroll.setDrawsBackground(false)\n"
-    "	let messageList = $.FlippedView.alloc.initWithFrame($.NSMakeRect(0, 0, width, 100))\n"
-    "	messageScroll.setDocumentView(messageList)\n"
-    "	content.addSubview(messageScroll)\n"
-    "\n"
-    "	let scrollToEnd = () => {\n"
-    "		let visibleHeight = messageScroll.contentSize.height\n"
-    "		messageList.setFrameSize($.NSMakeSize(width, Math.max(messageTop, visibleHeight)))\n"
-    "		messageList.scrollPoint($.NSMakePoint(0, Math.max(0, messageTop - visibleHeight)))\n"
-    "	}\n"
-    "\n"
-    "	let addMessage = (text, isUser) => {\n"
-    "		let maxTextWidth = width - 110\n"
-    "		let label = makeLabel(text, 13)\n"
-    "		label.setSelectable(true)\n"
-    "		let size = label.cell.cellSizeForBounds($.NSMakeRect(0, 0, maxTextWidth, 100000))\n"
-    "		let textWidth = Math.ceil(size.width)\n"
-    "		let textHeight = Math.ceil(size.height)\n"
-    "		let bubbleWidth = textWidth + 24\n"
-    "		let bubble = $.NSBox.alloc.initWithFrame($.NSMakeRect(isUser ? width - bubbleWidth - 20 : 16, messageTop, bubbleWidth, textHeight + 16))\n"
-    "		bubble.setBoxType(4)\n"
-    "		bubble.setTitlePosition(0)\n"
-    "		bubble.setBorderWidth(0)\n"
-    "		bubble.setCornerRadius(12)\n"
-    "		bubble.setContentViewMargins($.NSMakeSize(0, 0))\n"
-    "		bubble.setFillColor(isUser ? $.NSColor.systemBlueColor : $.NSColor.unemphasizedSelectedContentBackgroundColor)\n"
-    "		label.setTextColor(isUser ? $.NSColor.whiteColor : $.NSColor.labelColor)\n"
-    "		label.setFrame($.NSMakeRect(12, 8, textWidth, textHeight))\n"
-    "		bubble.contentView.addSubview(label)\n"
-    "		messageList.addSubview(bubble)\n"
-    "		messageTop += textHeight + 26\n"
-    "		scrollToEnd()\n"
-    "	}\n"
-    "\n"
-    "	let spinner = $.NSProgressIndicator.alloc.initWithFrame($.NSMakeRect(16, 0, 16, 16))\n"
-    "	spinner.setStyle(1)\n"
-    "	spinner.setDisplayedWhenStopped(false)\n"
-    "	content.addSubview(spinner)\n"
-    "\n"
-    "	let status = makeLabel('Ready', 11)\n"
-    "	status.setTextColor($.NSColor.secondaryLabelColor)\n"
-    "	content.addSubview(status)\n"
-    "\n"
-    "	let inputBox = $.NSBox.alloc.initWithFrame($.NSMakeRect(12, 12, width - 274, lineHeight + 14))\n"
-    "	inputBox.setBoxType(4)\n"
-    "	inputBox.setTitlePosition(0)\n"
-    "	inputBox.setCornerRadius(10)\n"
-    "	inputBox.setContentViewMargins($.NSMakeSize(0, 0))\n"
-    "	inputBox.setBorderColor($.NSColor.separatorColor)\n"
-    "	inputBox.setFillColor($.NSColor.textBackgroundColor)\n"
-    "	content.addSubview(inputBox)\n"
-    "\n"
-    "	let inputWidth = width - 290\n"
-    "	let inputScroll = $.NSScrollView.alloc.initWithFrame($.NSMakeRect(7, 6, inputWidth, lineHeight))\n"
-    "	inputScroll.setDrawsBackground(false)\n"
-    "	inputScroll.setHasVerticalScroller(true)\n"
-    "	inputScroll.setAutohidesScrollers(true)\n"
-    "	inputScroll.setScrollerStyle(1)\n"
-    "	let input = $.NSTextView.alloc.initWithFrame($.NSMakeRect(0, 0, inputWidth, lineHeight))\n"
-    "	input.setFont($.NSFont.systemFontOfSize(14))\n"
-    "	input.setRichText(false)\n"
-    "	input.setDrawsBackground(false)\n"
-    "	input.setAllowsUndo(true)\n"
-    "	input.setVerticallyResizable(true)\n"
-    "	input.setAutoresizingMask(2)\n"
-    "	inputScroll.setDocumentView(input)\n"
-    "	inputBox.contentView.addSubview(inputScroll)\n"
-    "\n"
-    "	let sendButton = $.NSButton.alloc.initWithFrame($.NSMakeRect(width - 82, 12, 72, 32))\n"
-    "	sendButton.setTitle('Send')\n"
-    "	sendButton.setBezelStyle(1)\n"
-    "	content.addSubview(sendButton)\n"
-    "\n"
-    "	let modelPopup = $.NSPopUpButton.alloc.initWithFramePullsDown($.NSMakeRect(width - 256, 15, 170, 26), false)\n"
-    "	modelPopup.setControlSize(1)\n"
-    "	modelPopup.setFont($.NSFont.systemFontOfSize(11))\n"
-    "	models.forEach(model => modelPopup.addItemWithTitle(model.title))\n"
-    "	content.addSubview(modelPopup)\n"
-    "\n"
-    "	let keysButton = $.NSButton.alloc.initWithFrame($.NSMakeRect(width - 70, height - 32, 58, 24))\n"
-    "	keysButton.setTitle('Keys')\n"
-    "	keysButton.setBezelStyle(1)\n"
-    "	keysButton.setControlSize(1)\n"
-    "	keysButton.setFont($.NSFont.systemFontOfSize(11))\n"
-    "	content.addSubview(keysButton)\n"
-    "\n"
-    "	let selectedModel = () => models[Number(modelPopup.indexOfSelectedItem)]\n"
-    "\n"
-    "	// The C program owns key lookup and storage, so the key never appears in a process argument\n"
-    "	let runKeyCommand = (command, provider, inputText) => {\n"
-    "		let keyTask = $.NSTask.alloc.init\n"
-    "		keyTask.setLaunchPath(executablePath)\n"
-    "		keyTask.setArguments($([command, provider]))\n"
-    "		let pipe = $.NSPipe.pipe\n"
-    "		keyTask.setStandardInput(pipe)\n"
-    "		keyTask.launch\n"
-    "		if (inputText) pipe.fileHandleForWriting.writeData($(inputText).dataUsingEncoding($.NSUTF8StringEncoding))\n"
-    "		pipe.fileHandleForWriting.closeFile\n"
-    "		keyTask.waitUntilExit\n"
-    "		return keyTask.terminationStatus == 0\n"
-    "	}\n"
-    "\n"
-    "	let showAlert = (title, detail) => {\n"
-    "		let alert = $.NSAlert.alloc.init\n"
-    "		alert.setMessageText(title)\n"
-    "		alert.setInformativeText(detail)\n"
-    "		alert.runModal\n"
-    "	}\n"
-    "\n"
-    "	let promptForKey = provider => {\n"
-    "		let providerName = provider == 'gemini' ? 'Google Gemini' : 'OpenRouter'\n"
-    "		let fileName = provider == 'gemini' ? '~/.coworker_key' : '~/.openrouter_key'\n"
-    "		let alert = $.NSAlert.alloc.init\n"
-    "		alert.setMessageText(providerName + ' API key')\n"
-    "		alert.setInformativeText('Saved to ' + fileName + ', readable only by you.')\n"
-    "		alert.addButtonWithTitle('Save')\n"
-    "		alert.addButtonWithTitle('Cancel')\n"
-    "		let field = $.NSSecureTextField.alloc.initWithFrame($.NSMakeRect(0, 0, 300, 24))\n"
-    "		alert.setAccessoryView(field)\n"
-    "		alert.window.setInitialFirstResponder(field)\n"
-    "		app.activateIgnoringOtherApps(true)\n"
-    "		if (alert.runModal != 1000) return false\n"
-    "		let key = ObjC.unwrap(field.stringValue).trim()\n"
-    "		if (key && runKeyCommand('--save-key', provider, key)) return true\n"
-    "		showAlert('Key not saved', 'The key was empty, contained spaces, or the file could not be written.')\n"
-    "		return false\n"
-    "	}\n"
-    "\n"
-    "	// Small muted line under the user's bubble\n"
-    "	let addSubtext = text => {\n"
-    "		let attributes = $.NSMutableDictionary.alloc.init\n"
-    "		attributes.setObjectForKey($.NSColor.tertiaryLabelColor, $.NSForegroundColorAttributeName)\n"
-    "		attributes.setObjectForKey($.NSFont.systemFontOfSize(11), $.NSFontAttributeName)\n"
-    "		let label = makeLabel('', 11)\n"
-    "		label.setAttributedStringValue($.NSAttributedString.alloc.initWithStringAttributes(text, attributes))\n"
-    "		let size = label.cell.cellSizeForBounds($.NSMakeRect(0, 0, width - 110, 100000))\n"
-    "		let textWidth = Math.ceil(size.width)\n"
-    "		let textHeight = Math.ceil(size.height)\n"
-    "		label.setFrame($.NSMakeRect(width - textWidth - 24, messageTop - 6, textWidth, textHeight))\n"
-    "		messageList.addSubview(label)\n"
-    "		messageTop += textHeight + 6\n"
-    "		scrollToEnd()\n"
-    "	}\n"
-    "\n"
-    "	let readOutput = () => {\n"
-    "		let raw = $.NSString.stringWithContentsOfFileEncodingError(outputPath, $.NSUTF8StringEncoding, $())\n"
-    "		return ObjC.unwrap(raw) || ''\n"
-    "	}\n"
-    "\n"
-    "	let showScout = text => {\n"
-    "		if (scoutShown) return\n"
-    "		let match = text.match(/\\[SCOUT: ([^\\n]*)\\]\\n/)\n"
-    "		if (!match) return\n"
-    "		scoutShown = true\n"
-    "		addSubtext('Scout Round 1: ' + match[1])\n"
-    "	}\n"
-    "\n"
-    "	// Grow the input with its text, then give the remaining space to the messages\n"
-    "	let layoutInput = () => {\n"
-    "		input.layoutManager.ensureLayoutForTextContainer(input.textContainer)\n"
-    "		let usedHeight = input.layoutManager.usedRectForTextContainer(input.textContainer).size.height\n"
-    "		let oneLine = Math.ceil(input.layoutManager.defaultLineHeightForFont(input.font))\n"
-    "		let visibleHeight = Math.min(Math.max(Math.ceil(usedHeight), oneLine), oneLine * maxLines)\n"
-    "		let boxHeight = visibleHeight + 14\n"
-    "		let statusBottom = 12 + boxHeight + 4\n"
-    "		inputBox.setFrameSize($.NSMakeSize(width - 274, boxHeight))\n"
-    "		inputScroll.setFrame($.NSMakeRect(7, 7, inputWidth, visibleHeight))\n"
-    "		spinner.setFrameOrigin($.NSMakePoint(16, statusBottom + 3))\n"
-    "		status.setFrame($.NSMakeRect(38, statusBottom + 3, width - 54, 16))\n"
-    "		let listBottom = statusBottom + statusHeight\n"
-    "		messageScroll.setFrame($.NSMakeRect(0, listBottom, width, height - headerHeight - listBottom))\n"
-    "		scrollToEnd()\n"
-    "		input.scrollRangeToVisible(input.selectedRange)\n"
-    "		content.setNeedsDisplay(true)\n"
-    "	}\n"
-    "\n"
-    "	let send = () => {\n"
-    "		if (task) return\n"
-    "		let text = ObjC.unwrap(input.string).trim()\n"
-    "		if (!text) return\n"
-    "		let model = selectedModel()\n"
-    "		// Ask before clearing the input, so cancelling keeps the message\n"
-    "		if (!runKeyCommand('--has-key', model.provider) && !promptForKey(model.provider)) return\n"
-    "		activeModel = model\n"
-    "		scoutShown = false\n"
-    "		addMessage(text, true)\n"
-    "		input.setString('')\n"
-    "		layoutInput()\n"
-    "\n"
-    "		outputPath = ObjC.unwrap($.NSTemporaryDirectory()) + 'coworker-' + Date.now() + '.log'\n"
-    "		$.NSFileManager.defaultManager.createFileAtPathContentsAttributes(outputPath, $(), $())\n"
-    "		let outputHandle = $.NSFileHandle.fileHandleForWritingAtPath(outputPath)\n"
-    "		task = $.NSTask.alloc.init\n"
-    "		task.setLaunchPath(executablePath)\n"
-    "		task.setArguments($(['--model', model.id, text]))\n"
-    "		task.setStandardOutput(outputHandle)\n"
-    "		task.setStandardError(outputHandle)\n"
-    "		task.launch\n"
-    "\n"
-    "		startTime = Date.now()\n"
-    "		sendButton.setEnabled(false)\n"
-    "		modelPopup.setEnabled(false)\n"
-    "		keysButton.setEnabled(false)\n"
-    "		spinner.startAnimation(null)\n"
-    "		status.setStringValue('Working\\u2026')\n"
-    "	}\n"
-    "\n"
-    "	let finish = () => {\n"
-    "		let rawText = readOutput()\n"
-    "		showScout(rawText)\n"
-    "		rawText = rawText.replace(/\\[SCOUT: [^\\n]*\\]\\n/, '')\n"
-    "		let tokenStr = ''\n"
-    "		let tokenMatch = rawText.match(/\\[TOKENS: p=(\\d+), c=(\\d+), t=(\\d+)\\]/)\n"
-    "		if (tokenMatch) {\n"
-    "			tokenStr = ' \\u00b7 ' + tokenMatch[1] + ' in / ' + tokenMatch[2] + ' out tokens'\n"
-    "			rawText = rawText.replace(tokenMatch[0], '')\n"
-    "		}\n"
-    "		let output = rawText.replace('Scouting project... ', '').replace('Thinking/Operating... ', '').trim()\n"
-    "		let failed = task.terminationStatus != 0 || output.includes('[PATCH ERROR]') || output.includes('[NO ACTIONS PARSED]')\n"
-    "		$.NSFileManager.defaultManager.removeItemAtPathError(outputPath, $())\n"
-    "		task = null\n"
-    "\n"
-    "		if (output.length > 4000) output = output.slice(0, 4000) + '\\u2026'\n"
-    "		addMessage(output || 'Finished with no output.', false)\n"
-    "		spinner.stopAnimation(null)\n"
-    "		sendButton.setEnabled(true)\n"
-    "		modelPopup.setEnabled(true)\n"
-    "		keysButton.setEnabled(true)\n"
-    "		let seconds = Math.round((Date.now() - startTime) / 1000)\n"
-    "		status.setStringValue((failed ? '\\u26a0\\ufe0f Finished with problems' : '\\u2705 Done') + ' in ' + seconds + 's \\u00b7 ' + activeModel.title + tokenStr)\n"
-    "		let sound = $.NSSound.soundNamed(failed ? 'Basso' : 'Glass')\n"
-    "		sound.play\n"
-    "	}\n"
-    "\n"
-    "	ObjC.registerSubclass({\n"
-    "		name: 'ChatController',\n"
-    "		superclass: 'NSObject',\n"
-    "		methods: {\n"
-    "			'send:': {\n"
-    "				types: ['void', ['id']],\n"
-    "				implementation: () => send()\n"
-    "			},\n"
-    "			'poll:': {\n"
-    "				types: ['void', ['id']],\n"
-    "				implementation: () => {\n"
-    "					if (!task) return\n"
-    "					if (!task.isRunning) finish()\n"
-    "					else if (!scoutShown) showScout(readOutput())\n"
-    "				}\n"
-    "			},\n"
-    "			'showKeys:': {\n"
-    "				types: ['void', ['id']],\n"
-    "				implementation: () => promptForKey(selectedModel().provider)\n"
-    "			},\n"
-    "			'textDidChange:': {\n"
-    "				types: ['void', ['id']],\n"
-    "				implementation: () => layoutInput()\n"
-    "			},\n"
-    "			'textView:doCommandBySelector:': {\n"
-    "				types: ['bool', ['id', 'selector']],\n"
-    "				implementation: (textView, selector) => {\n"
-    "					if (selector != 'insertNewline:') return false\n"
-    "					// Shift+Return adds a line, Return sends\n"
-    "					if (app.currentEvent.modifierFlags & (1 << 17)) {\n"
-    "						textView.insertNewlineIgnoringFieldEditor(null)\n"
-    "					} else {\n"
-    "						send()\n"
-    "					}\n"
-    "					return true\n"
-    "				}\n"
-    "			},\n"
-    "			'windowWillClose:': {\n"
-    "				types: ['void', ['id']],\n"
-    "				implementation: () => app.terminate(null)\n"
-    "			}\n"
-    "		}\n"
-    "	})\n"
-    "\n"
-    "	let controller = $.ChatController.alloc.init\n"
-    "	input.setDelegate(controller)\n"
-    "	window.setDelegate(controller)\n"
-    "	sendButton.setTarget(controller)\n"
-    "	sendButton.setAction('send:')\n"
-    "	keysButton.setTarget(controller)\n"
-    "	keysButton.setAction('showKeys:')\n"
-    "	$.NSTimer.scheduledTimerWithTimeIntervalTargetSelectorUserInfoRepeats(0.2, controller, 'poll:', null, true)\n"
-    "\n"
-    "	layoutInput()\n"
-    "	window.makeKeyAndOrderFront(null)\n"
-    "	window.makeFirstResponder(input)\n"
-    "	app.activateIgnoringOtherApps(true)\n"
-    "	app.run\n"
-    "}\n";
+/* ---- Native window: Cocoa through the Objective-C runtime, loaded at run time ---- */
+
+typedef struct { double x, y, w, h; } UiRect;
+typedef struct { double w, h; } UiSize;
+typedef struct { double x, y; } UiPoint;
+
+static void *(*get_class)(const char *);
+static void *(*get_selector)(const char *);
+static void *(*new_class)(void *, const char *, size_t);
+static signed char (*add_method)(void *, void *, void (*)(void), const char *);
+static void (*register_class)(void *);
+static void *msg_send;
+
+#define MSG(result, ...) ((result (*)(void *, void *, ##__VA_ARGS__))msg_send)
+#define SEL_(name) get_selector(name)
+#define CLS(name) get_class(name)
+
+static void *get(void *object, const char *name) { return MSG(void *)(object, SEL_(name)); }
+static void set_object(void *object, const char *name, const void *value) { MSG(void, const void *)(object, SEL_(name), value); }
+static void set_long(void *object, const char *name, long value) { MSG(void, long)(object, SEL_(name), value); }
+static void set_bool(void *object, const char *name, int value) { MSG(void, signed char)(object, SEL_(name), (signed char)value); }
+static void set_frame(void *view, double x, double y, double w, double h) { MSG(void, UiRect)(view, SEL_("setFrame:"), (UiRect){x, y, w, h}); }
+static void *color(const char *name) { return get(CLS("NSColor"), name); }
+static void *font(double size) { return MSG(void *, double)(CLS("NSFont"), SEL_("systemFontOfSize:"), size); }
+
+static void *string(const char *text) {
+    void *result = MSG(void *, const char *)(CLS("NSString"), SEL_("stringWithUTF8String:"), text);
+    return result ? result : MSG(void *, const char *)(CLS("NSString"), SEL_("stringWithUTF8String:"), "(unreadable text)");
+}
+
+static const char *utf8_of(void *view) {
+    const char *text = MSG(const char *)(get(view, "stringValue"), SEL_("UTF8String"));
+    return text ? text : "";
+}
+
+static void *make_view(const char *class_name, double x, double y, double w, double h) {
+    return MSG(void *, UiRect)(get(CLS(class_name), "alloc"), SEL_("initWithFrame:"), (UiRect){x, y, w, h});
+}
+
+static void *make_label(const char *text, double size) {
+    void *label = MSG(void *, void *)(CLS("NSTextField"), SEL_("wrappingLabelWithString:"), string(text));
+    set_object(label, "setFont:", font(size));
+    return label;
+}
+
+static void *make_button(const char *title, void *target, const char *action, double x, double y, double w, double h) {
+    void *button = make_view("NSButton", x, y, w, h);
+    set_object(button, "setTitle:", string(title));
+    set_long(button, "setBezelStyle:", 1);
+    set_object(button, "setTarget:", target);
+    set_object(button, "setAction:", SEL_(action));
+    return button;
+}
+
+static UiSize text_size(void *label, double max_width) {
+    return MSG(UiSize, UiRect)(get(label, "cell"), SEL_("cellSizeForBounds:"), (UiRect){0, 0, max_width, 100000});
+}
+
+#define WIDTH 560.0
+#define HEIGHT 600.0
+#define INPUT_TEXT_WIDTH 230.0
+
+static const struct { const char *title, *model; } MENU[] = {
+    {"\u2014 Google Gemini Key \u2014", NULL},
+    {"Gemini 3.5 Flash-Lite", "gemini-3.5-flash-lite"},
+    {"\u2014 OpenRouter Key \u2014", NULL},
+    {"GLM 5.3 (Free)", "z-ai/glm-5.3:free"},
+    {"Nemotron 3 Ultra 550B (Free)", "nvidia/nemotron-3-ultra-550b-a55b:free"},
+    {"Gemma 4 31B (Free)", "google/gemma-4-31b-it:free"},
+    {"OpenRouter Auto-Free", "openrouter/free"}
+};
+
+static void *g_app, *g_controller, *g_list, *g_scroll, *g_spinner, *g_status;
+static void *g_input, *g_input_box, *g_input_scroll, *g_measure, *g_popup, *g_send, *g_keys;
+static const char *g_exe_path;
+static double g_message_top = 12, g_list_height = 400;
+static int g_is_running = 0;
+static long g_run_number = 0;
+static pid_t g_child = 0;
+static long long g_started_ms;
+static Buffer g_output;
+static char g_used_model[128], g_tokens[96];
+
+static const char *selected_model(void) {
+    long index = MSG(long)(g_popup, SEL_("indexOfSelectedItem"));
+    return index >= 0 && MENU[index].model ? MENU[index].model : DEFAULT_MODEL;
+}
+
+static void scroll_to_end(void) {
+    double height = g_message_top > g_list_height ? g_message_top : g_list_height;
+    MSG(void, UiSize)(g_list, SEL_("setFrameSize:"), (UiSize){WIDTH, height});
+    MSG(void, UiPoint)(g_list, SEL_("scrollPoint:"), (UiPoint){0, height - g_list_height});
+}
+
+/* kind: 0 assistant bubble, 1 user bubble, 2 muted note under the user bubble */
+static void add_message(const char *text, int kind) {
+    void *label = make_label(text, kind == 2 ? 11 : 13);
+    set_bool(label, "setSelectable:", 1);
+    UiSize size = text_size(label, WIDTH - 110);
+    if (kind == 2) {
+        set_object(label, "setTextColor:", color("tertiaryLabelColor"));
+        set_frame(label, WIDTH - size.w - 24, g_message_top - 6, size.w, size.h);
+        set_object(g_list, "addSubview:", label);
+        g_message_top += size.h + 6;
+    } else {
+        double x = kind == 1 ? WIDTH - size.w - 44 : 16;
+        void *bubble = make_view("NSBox", x, g_message_top, size.w + 24, size.h + 16);
+        set_long(bubble, "setBoxType:", 4);
+        set_long(bubble, "setTitlePosition:", 0);
+        MSG(void, double)(bubble, SEL_("setBorderWidth:"), 0);
+        MSG(void, double)(bubble, SEL_("setCornerRadius:"), 12);
+        MSG(void, UiSize)(bubble, SEL_("setContentViewMargins:"), (UiSize){0, 0});
+        set_object(bubble, "setFillColor:", color(kind == 1 ? "systemBlueColor" : "unemphasizedSelectedContentBackgroundColor"));
+        set_object(label, "setTextColor:", color(kind == 1 ? "whiteColor" : "labelColor"));
+        set_frame(label, 12, 8, size.w, size.h);
+        set_object(get(bubble, "contentView"), "addSubview:", label);
+        set_object(g_list, "addSubview:", bubble);
+        g_message_top += size.h + 26;
+    }
+    scroll_to_end();
+}
+
+static void set_status(const char *text) {
+    set_object(g_status, "setStringValue:", string(text));
+}
+
+/* Grow the input up to four lines and give the rest of the window to the messages */
+static void layout_input(void) {
+    const char *text = MSG(const char *)(get(g_input, "string"), SEL_("UTF8String"));
+    char sample[8192];
+    size_t length = strlen(text);
+    snprintf(sample, sizeof(sample), "%s%s", text, length == 0 || text[length - 1] == '\n' ? "x" : "");
+    set_object(g_measure, "setStringValue:", string(sample));
+    double height = text_size(g_measure, INPUT_TEXT_WIDTH - 6).h;
+    if (height < 18) height = 18;
+    if (height > 72) height = 72;
+    double status_y = 12 + height + 14 + 7;
+    double list_y = status_y + 23;
+    g_list_height = HEIGHT - 36 - list_y;
+    set_frame(g_input_box, 12, 12, INPUT_TEXT_WIDTH + 14, height + 14);
+    set_frame(g_input_scroll, 7, 7, INPUT_TEXT_WIDTH, height);
+    set_frame(g_spinner, 16, status_y, 16, 16);
+    set_frame(g_status, 38, status_y, WIDTH - 54, 16);
+    set_frame(g_scroll, 0, list_y, WIDTH, g_list_height);
+    scroll_to_end();
+}
+
+static void update_key_dot(void) {
+    Provider provider = provider_for_model(selected_model());
+    char key[512];
+    const char *tint = read_key_file(provider, key, sizeof(key)) ? "systemGreenColor"
+                     : load_key(provider, key, sizeof(key)) ? "systemOrangeColor" : "systemRedColor";
+    void *title = MSG(void *, void *)(get(CLS("NSMutableAttributedString"), "alloc"), SEL_("initWithString:"), string("\u25cf Keys"));
+    typedef struct { unsigned long location, length; } Range;
+    MSG(void, void *, void *, Range)(title, SEL_("addAttribute:value:range:"), string("NSColor"), color("labelColor"), (Range){0, 6});
+    MSG(void, void *, void *, Range)(title, SEL_("addAttribute:value:range:"), string("NSColor"), color(tint), (Range){0, 1});
+    set_object(g_keys, "setAttributedTitle:", title);
+}
+
+static int prompt_for_key(void) {
+    Provider provider = provider_for_model(selected_model());
+    char key[512] = "";
+    read_key_file(provider, key, sizeof(key));
+    void *alert = get(get(CLS("NSAlert"), "alloc"), "init");
+    set_object(alert, "setMessageText:", string(provider == PROVIDER_GEMINI ? "Google Gemini API key" : "OpenRouter API key"));
+    set_object(alert, "setInformativeText:", string(provider == PROVIDER_GEMINI ? "Saved to ~/.coworker_key" : "Saved to ~/.openrouter_key"));
+    MSG(void *, void *)(alert, SEL_("addButtonWithTitle:"), string("Save"));
+    MSG(void *, void *)(alert, SEL_("addButtonWithTitle:"), string("Cancel"));
+    void *field = make_view("NSTextField", 0, 0, 340, 24);
+    set_object(field, "setStringValue:", string(key));
+    set_object(alert, "setAccessoryView:", field);
+    set_object(get(alert, "window"), "setInitialFirstResponder:", field);
+    set_bool(g_app, "activateIgnoringOtherApps:", 1);
+    if (MSG(long)(alert, SEL_("runModal")) != 1000) return 0;
+    int saved = write_key(provider, utf8_of(field));
+    if (!saved) set_status("Key not saved: it was empty or contained spaces.");
+    update_key_dot();
+    return saved;
+}
+
+static void set_running(int running) {
+    g_is_running = running;
+    set_object(g_send, "setTitle:", string(running ? "Stop" : "Send"));
+    set_object(g_send, "setBezelColor:", running ? color("systemRedColor") : NULL);
+    set_bool(g_popup, "setEnabled:", !running);
+    set_bool(g_keys, "setEnabled:", !running);
+    set_object(g_spinner, running ? "startAnimation:" : "stopAnimation:", NULL);
+}
+
+typedef struct { long run; int code; char *line; } Event;
+
+/* Runs on the main queue for each line the request process prints */
+static void handle_line(void *context) {
+    Event event = *(Event *)context;
+    free(context);
+    char *line = event.line;
+    if (!g_is_running || event.run != g_run_number) {
+        free(line);
+        return;
+    }
+    size_t length = strlen(line);
+    if (strncmp(line, "[STATUS: ", 9) == 0 && length > 10) {
+        line[length - 1] = '\0';
+        set_status(line + 9);
+    } else if (strncmp(line, "[SCOUT: ", 8) == 0 || strncmp(line, "[SPEC: ", 7) == 0) {
+        if (length > 8) line[length - 1] = '\0';
+        char note[800];
+        int is_spec = line[2] == 'P';
+        snprintf(note, sizeof(note), "%s%s", is_spec ? "<SPEC> " : "Scout Round 1: ", line + (is_spec ? 7 : 8));
+        if (!is_spec || line[7]) add_message(note, 2);
+    } else if (strncmp(line, "[MODEL: ", 8) == 0) {
+        snprintf(g_used_model, sizeof(g_used_model), "%.*s", (int)strcspn(line + 8, "]"), line + 8);
+    } else if (strncmp(line, "[TOKENS: ", 9) == 0) {
+        int in = 0, out = 0;
+        if (sscanf(line, "[TOKENS: p=%d, c=%d", &in, &out) == 2) {
+            snprintf(g_tokens, sizeof(g_tokens), " \u00b7 %d in / %d out tokens", in, out);
+        }
+    } else if (length > 0 && strcmp(line, "[DONE]") != 0 && g_output.len < 4000) {
+        buf_append(&g_output, line, length);
+        buf_append(&g_output, "\n", 1);
+    }
+    free(line);
+}
+
+/* Return the window to its ready state and report how the turn ended */
+static void conclude_turn(int code, int stopped) {
+    int failed = code != 0 || strstr(g_output.data, "[PATCH ERROR]") || strstr(g_output.data, "[NO ACTIONS PARSED]");
+    set_running(0);
+    add_message(stopped ? "Stopped." : g_output.len ? g_output.data : "Finished with no output.", 0);
+    char status[400];
+    snprintf(status, sizeof(status), "%s in %llds \u00b7 %s%s",
+             stopped ? "\u23f9 Stopped" : failed ? "\u26a0\ufe0f Problems" : "\u2705 Done",
+             (now_ms() - g_started_ms) / 1000, g_used_model, g_tokens);
+    set_status(status);
+    if (!stopped) {
+        void *sound = MSG(void *, void *)(CLS("NSSound"), SEL_("soundNamed:"), string(failed ? "Basso" : "Glass"));
+        get(sound, "play");
+    }
+}
+
+/* Runs on the main queue once a request process has exited */
+static void handle_finish(void *context) {
+    Event event = *(Event *)context;
+    free(context);
+    if (!g_is_running || event.run != g_run_number) return;
+    g_child = 0;
+    conclude_turn(event.code, 0);
+}
+
+static void post_event(long run, int code, char *line, void (*handler)(void *)) {
+    Event *event = malloc(sizeof(Event));
+    *event = (Event){run, code, line};
+    dispatch_async_f(dispatch_get_main_queue(), event, handler);
+}
+
+/* Background thread: forward output lines, then report the exit code */
+typedef struct { int fd; pid_t child; long run; } Reader;
+
+static void *read_output(void *context) {
+    Reader reader = *(Reader *)context;
+    free(context);
+    FILE *stream = fdopen(reader.fd, "r");
+    char *line = NULL;
+    size_t capacity = 0;
+    while (stream && getline(&line, &capacity, stream) > 0) {
+        line[strcspn(line, "\r\n")] = '\0';
+        post_event(reader.run, 0, strdup(line), handle_line);
+    }
+    free(line);
+    if (stream) fclose(stream);
+    int status = 0;
+    waitpid(reader.child, &status, 0);
+    post_event(reader.run, WIFEXITED(status) ? WEXITSTATUS(status) : 130, NULL, handle_finish);
+    return NULL;
+}
+
+static int start_request(const char *model, const char *text) {
+    int fds[2];
+    if (pipe(fds) != 0) return 0;
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_adddup2(&actions, fds[1], STDOUT_FILENO);
+    posix_spawn_file_actions_adddup2(&actions, fds[1], STDERR_FILENO);
+    posix_spawn_file_actions_addclose(&actions, fds[0]);
+    posix_spawn_file_actions_addclose(&actions, fds[1]);
+    char *arguments[] = {(char *)g_exe_path, "--model", (char *)model, (char *)text, NULL};
+    pid_t child;
+    int error = posix_spawn(&child, g_exe_path, &actions, NULL, arguments, environ);
+    posix_spawn_file_actions_destroy(&actions);
+    close(fds[1]);
+    if (error != 0) {
+        close(fds[0]);
+        return 0;
+    }
+    g_child = child;
+    g_run_number++;
+    Reader *reader = malloc(sizeof(Reader));
+    *reader = (Reader){fds[0], child, g_run_number};
+    pthread_t thread;
+    pthread_create(&thread, NULL, read_output, reader);
+    pthread_detach(thread);
+    return 1;
+}
+
+/* If a stopped request has not exited shortly after, end it outright */
+static void force_stop(void *context) {
+    pid_t child = (pid_t)(long)context;
+    /* 0 means still running and not yet collected by its reader thread */
+    if (waitpid(child, NULL, WNOHANG) == 0) kill(child, SIGKILL);
+}
+
+static void send_or_stop(void) {
+    if (g_is_running) {
+        /* Ask the request to quit, and end the turn now without waiting for it */
+        if (g_child > 0) {
+            kill(g_child, SIGTERM);
+            dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 1500000000LL), dispatch_get_main_queue(),
+                             (void *)(long)g_child, force_stop);
+            g_child = 0;
+        }
+        conclude_turn(130, 1);
+        return;
+    }
+    char *text = trim_whitespace_copy(MSG(const char *)(get(g_input, "string"), SEL_("UTF8String")));
+    const char *model = selected_model();
+    char key[512];
+    if (*text && (load_key(provider_for_model(model), key, sizeof(key)) || prompt_for_key())) {
+        add_message(text, 1);
+        set_object(g_input, "setString:", string(""));
+        layout_input();
+        g_output.len = 0;
+        g_output.data[0] = '\0';
+        g_tokens[0] = '\0';
+        snprintf(g_used_model, sizeof(g_used_model), "%s", model);
+        g_started_ms = now_ms();
+        set_running(1);
+        set_status("Starting...");
+        if (!start_request(model, text)) {
+            set_running(0);
+            set_status("Could not start the request.");
+        }
+    }
+    free(text);
+}
+
+static void on_send(void *self, void *command, void *sender) { send_or_stop(); }
+static void on_keys(void *self, void *command, void *sender) { prompt_for_key(); }
+static void on_model(void *self, void *command, void *sender) { update_key_dot(); }
+static void on_text(void *self, void *command, void *note) { layout_input(); }
+static void on_close(void *self, void *command, void *note) {
+    if (g_child > 0) kill(g_child, SIGTERM);
+    set_object(g_app, "terminate:", NULL);
+}
+static signed char on_command(void *self, void *command, void *view, void *action) {
+    if (action != SEL_("insertNewline:")) return 0;
+    /* Shift+Return adds a line, Return sends */
+    if (MSG(unsigned long)(get(g_app, "currentEvent"), SEL_("modifierFlags")) & (1UL << 17)) {
+        set_object(view, "insertNewlineIgnoringFieldEditor:", NULL);
+    } else if (!g_is_running) {
+        send_or_stop();
+    }
+    return 1;
+}
+static signed char on_flipped(void *self, void *command) { return 1; }
+
+static int load_cocoa(void) {
+    void *objc = dlopen("/usr/lib/libobjc.A.dylib", RTLD_NOW | RTLD_GLOBAL);
+    if (!objc || !dlopen("/System/Library/Frameworks/Cocoa.framework/Cocoa", RTLD_NOW | RTLD_GLOBAL)) return 0;
+    *(void **)&get_class = dlsym(objc, "objc_getClass");
+    *(void **)&get_selector = dlsym(objc, "sel_registerName");
+    *(void **)&new_class = dlsym(objc, "objc_allocateClassPair");
+    *(void **)&add_method = dlsym(objc, "class_addMethod");
+    *(void **)&register_class = dlsym(objc, "objc_registerClassPair");
+    msg_send = dlsym(objc, "objc_msgSend");
+    return get_class && get_selector && new_class && add_method && register_class && msg_send;
+}
+
+static int run_native_window(const char *exe_path, const char *folder) {
+    if (!load_cocoa()) {
+        fprintf(stderr, "Could not load Cocoa\n");
+        return 1;
+    }
+    g_exe_path = exe_path;
+    buf_init(&g_output, 8192);
+    g_app = get(CLS("NSApplication"), "sharedApplication");
+    set_long(g_app, "setActivationPolicy:", 1);
+
+    void *flipped = new_class(CLS("NSView"), "FlippedView", 0);
+    add_method(flipped, SEL_("isFlipped"), (void (*)(void))on_flipped, "c@:");
+    register_class(flipped);
+    void *type = new_class(CLS("NSObject"), "ChatController", 0);
+    add_method(type, SEL_("send:"), (void (*)(void))on_send, "v@:@");
+    add_method(type, SEL_("showKeys:"), (void (*)(void))on_keys, "v@:@");
+    add_method(type, SEL_("modelChanged:"), (void (*)(void))on_model, "v@:@");
+    add_method(type, SEL_("textDidChange:"), (void (*)(void))on_text, "v@:@");
+    add_method(type, SEL_("windowWillClose:"), (void (*)(void))on_close, "v@:@");
+    add_method(type, SEL_("textView:doCommandBySelector:"), (void (*)(void))on_command, "c@:@:");
+    register_class(type);
+    g_controller = get(get(CLS("ChatController"), "alloc"), "init");
+
+    /* Edit menu, so copy and paste shortcuts work */
+    static const char *ITEMS[][3] = {{"Undo", "undo:", "z"}, {"Cut", "cut:", "x"}, {"Copy", "copy:", "c"},
+        {"Paste", "paste:", "v"}, {"Select All", "selectAll:", "a"}, {"Close", "performClose:", "w"}, {"Quit", "terminate:", "q"}};
+    void *bar = get(get(CLS("NSMenu"), "alloc"), "init");
+    void *holder = get(get(CLS("NSMenuItem"), "alloc"), "init");
+    void *edit = MSG(void *, void *)(get(CLS("NSMenu"), "alloc"), SEL_("initWithTitle:"), string("Edit"));
+    for (int i = 0; i < 7; i++) {
+        MSG(void *, void *, void *, void *)(edit, SEL_("addItemWithTitle:action:keyEquivalent:"),
+                                            string(ITEMS[i][0]), SEL_(ITEMS[i][1]), string(ITEMS[i][2]));
+    }
+    set_object(holder, "setSubmenu:", edit);
+    set_object(bar, "addItem:", holder);
+    set_object(g_app, "setMainMenu:", bar);
+
+    void *window = MSG(void *, UiRect, unsigned long, unsigned long, signed char)(get(CLS("NSWindow"), "alloc"),
+        SEL_("initWithContentRect:styleMask:backing:defer:"), (UiRect){0, 0, WIDTH, HEIGHT}, 7, 2, 0);
+    set_object(window, "setTitle:", string("Coworker AI 2.0"));
+    set_object(window, "setDelegate:", g_controller);
+    get(window, "center");
+    void *content = get(window, "contentView");
+
+    char heading[600];
+    snprintf(heading, sizeof(heading), "Working in %s", folder);
+    void *header = make_label(heading, 12);
+    set_object(header, "setTextColor:", color("secondaryLabelColor"));
+    set_frame(header, 16, HEIGHT - 28, WIDTH - 116, 18);
+
+    g_scroll = make_view("NSScrollView", 0, 0, WIDTH, 100);
+    set_bool(g_scroll, "setHasVerticalScroller:", 1);
+    set_bool(g_scroll, "setDrawsBackground:", 0);
+    g_list = make_view("FlippedView", 0, 0, WIDTH, 100);
+    set_object(g_scroll, "setDocumentView:", g_list);
+
+    g_spinner = make_view("NSProgressIndicator", 16, 0, 16, 16);
+    set_long(g_spinner, "setStyle:", 1);
+    set_bool(g_spinner, "setDisplayedWhenStopped:", 0);
+    g_status = make_label("Ready", 11);
+    set_object(g_status, "setTextColor:", color("secondaryLabelColor"));
+
+    g_input_box = make_view("NSBox", 12, 12, 244, 32);
+    set_long(g_input_box, "setBoxType:", 4);
+    set_long(g_input_box, "setTitlePosition:", 0);
+    MSG(void, double)(g_input_box, SEL_("setCornerRadius:"), 10);
+    MSG(void, UiSize)(g_input_box, SEL_("setContentViewMargins:"), (UiSize){0, 0});
+    set_object(g_input_box, "setBorderColor:", color("separatorColor"));
+    set_object(g_input_box, "setFillColor:", color("textBackgroundColor"));
+    g_input_scroll = make_view("NSScrollView", 7, 7, INPUT_TEXT_WIDTH, 18);
+    set_bool(g_input_scroll, "setDrawsBackground:", 0);
+    g_input = make_view("NSTextView", 0, 0, INPUT_TEXT_WIDTH, 18);
+    set_object(g_input, "setFont:", font(14));
+    set_bool(g_input, "setRichText:", 0);
+    set_bool(g_input, "setDrawsBackground:", 0);
+    set_bool(g_input, "setAllowsUndo:", 1);
+    set_bool(g_input, "setVerticallyResizable:", 1);
+    set_long(g_input, "setAutoresizingMask:", 2);
+    set_object(g_input, "setDelegate:", g_controller);
+    set_object(g_input_scroll, "setDocumentView:", g_input);
+    set_object(get(g_input_box, "contentView"), "addSubview:", g_input_scroll);
+    g_measure = make_label("x", 14);
+
+    g_popup = MSG(void *, UiRect, signed char)(get(CLS("NSPopUpButton"), "alloc"), SEL_("initWithFrame:pullsDown:"),
+                                             (UiRect){WIDTH - 296, 15, 210, 26}, 0);
+    set_bool(get(g_popup, "menu"), "setAutoenablesItems:", 0);
+    for (int i = 0; i < (int)(sizeof(MENU) / sizeof(MENU[0])); i++) {
+        set_object(g_popup, "addItemWithTitle:", string(MENU[i].title));
+        if (!MENU[i].model) set_bool(MSG(void *, long)(g_popup, SEL_("itemAtIndex:"), i), "setEnabled:", 0);
+    }
+    set_long(g_popup, "selectItemAtIndex:", 1);
+    set_object(g_popup, "setTarget:", g_controller);
+    set_object(g_popup, "setAction:", SEL_("modelChanged:"));
+    g_send = make_button("Send", g_controller, "send:", WIDTH - 82, 12, 72, 32);
+    g_keys = make_button("Keys", g_controller, "showKeys:", WIDTH - 90, HEIGHT - 32, 78, 24);
+
+    void *views[] = {header, g_scroll, g_spinner, g_status, g_input_box, g_popup, g_send, g_keys};
+    for (int i = 0; i < 8; i++) set_object(content, "addSubview:", views[i]);
+
+    update_key_dot();
+    layout_input();
+    set_object(window, "makeKeyAndOrderFront:", NULL);
+    set_object(window, "makeFirstResponder:", g_input);
+    set_bool(g_app, "activateIgnoringOtherApps:", 1);
+    get(g_app, "run");
+    return 0;
+}
 
 static void ensure_app_bundle(char **argv) {
     char exe_path[1024];
@@ -1223,6 +1563,8 @@ static void ensure_app_bundle(char **argv) {
     
     FILE *src = fopen(real_exe, "rb");
     if (src) {
+        /* A new file, not an overwrite: macOS can kill a binary rewritten in place */
+        unlink(dest_exe);
         FILE *dst = fopen(dest_exe, "wb");
         if (dst) {
             char buf[8192];
@@ -1247,14 +1589,6 @@ static void ensure_app_bundle(char **argv) {
 }
 
 int main(int argc, char **argv) {
-    /* Key helpers used by the chat window */
-    if (argc == 3 && (strcmp(argv[1], "--has-key") == 0 || strcmp(argv[1], "--save-key") == 0)) {
-        Provider provider = strcmp(argv[2], "openrouter") == 0 ? PROVIDER_OPENROUTER : PROVIDER_GEMINI;
-        char key[512];
-        int ok = strcmp(argv[1], "--has-key") == 0 ? load_key(provider, key, sizeof(key)) : save_key(provider);
-        return ok ? 0 : 1;
-    }
-
     ensure_app_bundle(argv);
 
     char instruction_buf[16384] = {0};
@@ -1284,10 +1618,7 @@ int main(int argc, char **argv) {
         if (_NSGetExecutablePath(exe_path, &exe_size) != 0) return 1;
 
         /* The window runs this same binary with each message as argv[1] */
-        execl("/usr/bin/osascript", "osascript", "-l", "JavaScript", "-e", CHAT_UI,
-              exe_path, base + 1, (char *)NULL);
-        perror("osascript");
-        return 1;
+        return run_native_window(exe_path, base + 1);
     }
     const char *model = DEFAULT_MODEL;
     const char *instruction = argv[1];
@@ -1296,6 +1627,14 @@ int main(int argc, char **argv) {
         instruction = argv[3];
     }
     snprintf(instruction_buf, sizeof(instruction_buf), "%s", instruction);
+
+    /* Only request processes catch Stop; the app itself must still quit normally */
+    signal(SIGTERM, request_cancel);
+    /* The process that launched us may have SIGTERM blocked, which would make Stop do nothing */
+    sigset_t stop_signals;
+    sigemptyset(&stop_signals);
+    sigaddset(&stop_signals, SIGTERM);
+    sigprocmask(SIG_UNBLOCK, &stop_signals, NULL);
 
     Provider provider = provider_for_model(model);
     char api_key[512];
@@ -1309,10 +1648,9 @@ int main(int argc, char **argv) {
     buf_init(&ctx, MAX_CONTEXT);
     collect_files(".", &ctx);
 
-    if (ctx.len > 4096) {
-        printf("Scouting project... ");
-        fflush(stdout);
+    char spec[600] = "";
 
+    if (ctx.len > 4096) {
         Buffer scout_ctx;
         buf_init(&scout_ctx, MAX_CONTEXT);
         ProjectFiles pf;
@@ -1328,8 +1666,9 @@ int main(int argc, char **argv) {
 
         const char *scout_sys =
             "You are a code scouting agent. Analyze the project file signatures and user instruction.\n"
-            "Output a JSON array of relevant file paths needed to fulfill the instruction, e.g. [\"main.c\", \"worker.c\"].\n"
-            "Output ONLY valid JSON and NO markdown formatting or prose.";
+            "First write <SPEC>one or two sentences describing the change to make</SPEC>.\n"
+            "Then output a JSON array of the relevant file paths, e.g. [\"main.c\", \"worker.c\"].\n"
+            "Output nothing else and NO markdown formatting.";
 
         Buffer scout_user;
         buf_init(&scout_user, scout_ctx.len + 2048);
@@ -1339,8 +1678,26 @@ int main(int argc, char **argv) {
         buf_append(&scout_user, instruction_buf, strlen(instruction_buf));
 
         const char *scout_model = provider == PROVIDER_GEMINI ? SCOUT_GEMINI_MODEL : model;
-        char *scout_raw = call_model(scout_model, api_key, scout_sys, scout_user.data, 2048, NULL, NULL);
+        char *scout_raw = call_model(scout_model, scout_sys, scout_user.data, 2048, NULL, NULL, NULL);
             if (scout_raw) {
+                /* Keep the spec on one line, and search only the text after it for file names */
+                const char *file_list = scout_raw;
+                const char *spec_start = strstr(scout_raw, "<SPEC>");
+                const char *spec_end = spec_start ? strstr(spec_start, "</SPEC>") : NULL;
+                if (spec_end) {
+                    spec_start += 6;
+                    size_t length = spec_end - spec_start;
+                    if (length >= sizeof(spec)) {
+                        length = sizeof(spec) - 1;
+                        /* do not cut a UTF-8 character in half */
+                        while (length > 0 && ((unsigned char)spec_start[length] & 0xC0) == 0x80) length--;
+                    }
+                    for (size_t k = 0; k < length; k++) {
+                        spec[k] = (unsigned char)spec_start[k] < ' ' ? ' ' : spec_start[k];
+                    }
+                    spec[length] = '\0';
+                    file_list = spec_end + 7;
+                }
                 Buffer target_ctx;
                 buf_init(&target_ctx, MAX_CONTEXT);
                 Buffer names;
@@ -1349,7 +1706,7 @@ int main(int argc, char **argv) {
                 pf_init(&pf, 32);
                 scan_files_meta(".", &pf);
                 for (size_t i = 0; i < pf.count; i++) {
-                    if (strstr(scout_raw, pf.entries[i].path)) {
+                    if (strstr(file_list, pf.entries[i].path)) {
                         FILE *f = fopen(pf.entries[i].path, "rb");
                         if (f) {
                             size_t sz = pf.entries[i].size;
@@ -1369,7 +1726,7 @@ int main(int argc, char **argv) {
                     }
                 }
                 /* The window shows this line under the user's message */
-                printf("\n[SCOUT: %s]\n", selected ? names.data : "no match, sending all files");
+                printf("[SCOUT: %s]\n[SPEC: %s]\n", selected ? names.data : "no match, sending all files", spec);
                 fflush(stdout);
                 free(names.data);
                 if (target_ctx.len > 0) {
@@ -1395,13 +1752,19 @@ int main(int argc, char **argv) {
     buf_append(&user_msg, ctx.data, ctx.len);
     buf_append(&user_msg, "\nINSTRUCTION:\n", 14);
     buf_append(&user_msg, instruction_buf, strlen(instruction_buf));
-
-    printf("Thinking/Operating... ");
-    fflush(stdout);
+    if (spec[0]) {
+        buf_append(&user_msg, "\nSCOUT SPEC:\n", strlen("\nSCOUT SPEC:\n"));
+        buf_append(&user_msg, spec, strlen(spec));
+    }
+    if (g_cancel_requested) return 130;
 
     int p_tokens = 0, c_tokens = 0;
-    char *reply = call_model(model, api_key, sys_prompt, user_msg.data, 65536, &p_tokens, &c_tokens);
+    const char *used_model = model;
+    char *reply = call_model(model, sys_prompt, user_msg.data, 65536, &p_tokens, &c_tokens, &used_model);
+    /* Last chance to stop: nothing has been written to disk yet */
+    if (g_cancel_requested) return 130;
     if (!reply) return 1;
+    printf("[MODEL: %s]\n", used_model);
 
     if (p_tokens > 0 || c_tokens > 0) {
         printf("[TOKENS: p=%d, c=%d, t=%d]\n", p_tokens, c_tokens, p_tokens + c_tokens);
@@ -1411,6 +1774,8 @@ int main(int argc, char **argv) {
     if (apply_actions(reply) == 0) {
         printf("[NO ACTIONS PARSED] Raw model reply:\n%s\n", reply);
     }
+    printf("\n[DONE]\n");
+    fflush(stdout);
 
     free(reply);
     free(user_msg.data);
