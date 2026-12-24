@@ -975,14 +975,52 @@ static void ensure_dirs(const char *filepath) {
     }
 }
 
-static void write_file(const char *path, const char *content, size_t len) {
-    if (strstr(path, "..") || path[0] == '/') return; /* Path jail */
-    ensure_dirs(path);
-    FILE *f = fopen(path, "wb");
-    if (!f) { perror(path); return; }
-    fwrite(content, 1, len, f);
+/* Changes are staged in memory and written only if every one of them applies */
+#define MAX_STAGED 64
+typedef struct { char path[512]; char *data; const char *label; } Staged;
+typedef struct { Staged files[MAX_STAGED]; int count; Buffer errors; } Changes;
+
+static void add_error(Changes *changes, const char *reason, const char *path, const char *search) {
+    char line[900];
+    snprintf(line, sizeof(line), "[PATCH ERROR] %s: %s\n", path, reason);
+    buf_append(&changes->errors, line, strlen(line));
+    if (search) {
+        /* the first lines are enough to tell the blocks apart */
+        size_t length = strlen(search);
+        buf_append(&changes->errors, search, length < 200 ? length : 200);
+        buf_append(&changes->errors, "\n", 1);
+    }
+}
+
+static char *read_text(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    Buffer text;
+    buf_init(&text, 4096);
+    char chunk[8192];
+    size_t n;
+    while ((n = fread(chunk, 1, sizeof(chunk), f)) > 0) buf_append(&text, chunk, n);
     fclose(f);
-    printf("[CREATED/WROTE] %s\n", path);
+    return text.data;
+}
+
+static Staged *stage(Changes *changes, const char *path) {
+    if (strstr(path, "..") || path[0] == '/') {
+        add_error(changes, "path is outside the folder", path, NULL);
+        return NULL;
+    }
+    for (int i = 0; i < changes->count; i++) {
+        if (strcmp(changes->files[i].path, path) == 0) return &changes->files[i];
+    }
+    if (changes->count == MAX_STAGED) {
+        add_error(changes, "too many files in one reply", path, NULL);
+        return NULL;
+    }
+    Staged *file = &changes->files[changes->count++];
+    snprintf(file->path, sizeof(file->path), "%s", path);
+    file->data = read_text(path);
+    file->label = NULL;
+    return file;
 }
 
 static char *trim_whitespace_copy(const char *s) {
@@ -994,142 +1032,97 @@ static char *trim_whitespace_copy(const char *s) {
     return strndup(s, len);
 }
 
-static void patch_file(const char *path, const char *search, const char *replace) {
-    if (strstr(path, "..") || path[0] == '/') return;
-    FILE *f = fopen(path, "rb");
-    if (!f) { fprintf(stderr, "[PATCH ERROR] Cannot open %s\n", path); return; }
-    fseek(f, 0, SEEK_END);
-    long sz = ftell(f);
-    rewind(f);
-    char *buf = malloc(sz + 1);
-    fread(buf, 1, sz, f);
-    buf[sz] = '\0';
-    fclose(f);
+/* Compares two lines, ignoring indentation and trailing spaces */
+static int same_line(const char *a, size_t a_length, const char *b, size_t b_length) {
+    while (a_length && (*a == ' ' || *a == '\t')) { a++; a_length--; }
+    while (b_length && (*b == ' ' || *b == '\t')) { b++; b_length--; }
+    while (a_length && strchr(" \t\r", a[a_length - 1])) a_length--;
+    while (b_length && strchr(" \t\r", b[b_length - 1])) b_length--;
+    return a_length == b_length && memcmp(a, b, a_length) == 0;
+}
 
-    char *pos = strstr(buf, search);
-    char *match_start = pos;
-    char *match_end = NULL;
+/* True when every line of search matches the lines starting at text; *end gets the
+   position just before the last matched line's newline */
+static int lines_match(const char *text, const char *search, const char **end) {
+    while (1) {
+        size_t text_length = strcspn(text, "\n");
+        size_t search_length = strcspn(search, "\n");
+        if (!same_line(text, text_length, search, search_length)) return 0;
+        text += text_length;
+        search += search_length;
+        if (!*search || !search[1]) break;
+        if (!*text) return 0;
+        text++;
+        search++;
+    }
+    *end = text;
+    return 1;
+}
 
-    if (!match_start) {
-        // Fallback: line-by-line trimmed comparison
-        // Split search into lines
-        int s_lines_count = 0;
-        for (const char *p = search; *p; p++) {
-            if (*p == '\n') s_lines_count++;
+/* Replace the one place search occurs. Returns NULL, or why it could not be done. */
+static const char *patch_text(char **data, const char *search, const char *replace) {
+    if (!*json_space(search)) return "the SEARCH block is empty";
+
+    const char *start = strstr(*data, search);
+    const char *end = NULL;
+    if (start) {
+        if (strstr(start + 1, search)) return "the SEARCH block appears more than once";
+        end = start + strlen(search);
+    } else {
+        /* whole lines, so indentation slips still match */
+        int matches = 0;
+        for (const char *line = *data; *line; ) {
+            const char *line_end;
+            if (lines_match(line, search, &line_end)) {
+                if (++matches > 1) return "the SEARCH block appears more than once";
+                start = line;
+                end = line_end;
+            }
+            line += strcspn(line, "\n");
+            if (*line) line++;
         }
-        if (*search && search[strlen(search) - 1] != '\n') s_lines_count++;
-
-        if (s_lines_count > 0) {
-            char **s_lines = malloc(s_lines_count * sizeof(char *));
-            int idx = 0;
-            char *s_dup = strdup(search);
-            char *line = strtok(s_dup, "\n");
-            while (line && idx < s_lines_count) {
-                s_lines[idx++] = trim_whitespace_copy(line);
-                line = strtok(NULL, "\n");
-            }
-            int actual_s_lines = idx;
-
-            // Split buf into lines (pointers to buf lines)
-            // We can scan through buf line by line to find a contiguous block matching s_lines
-            // Let's copy buf or use a line offset array
-            // A simple approach: count lines in buf
-            int b_lines_count = 0;
-            for (const char *p = buf; *p; p++) {
-                if (*p == '\n') b_lines_count++;
-            }
-            b_lines_count += 2;
-
-            char **b_line_starts = malloc(b_lines_count * sizeof(char *));
-            char **b_trimmed = malloc(b_lines_count * sizeof(char *));
-            int b_idx = 0;
-            
-            char *buf_dup = strdup(buf);
-            char *b_cursor = buf_dup;
-            // We need original pointers corresponding to buf_dup lines
-            // Let's do it safely:
-            free(buf_dup);
-
-            // Let's create an array of line starts in the original `buf`
-            const char **orig_line_starts = malloc(b_lines_count * sizeof(char *));
-            int orig_count = 0;
-            orig_line_starts[orig_count++] = buf;
-            for (char *p = buf; *p; p++) {
-                if (*p == '\n') {
-                    orig_line_starts[orig_count++] = p + 1;
-                }
-            }
-
-            char **orig_trimmed = malloc(orig_count * sizeof(char *));
-            for (int i = 0; i < orig_count; i++) {
-                // copy line until \n or \r or \0
-                char line_buf[2048];
-                int l_len = 0;
-                const char *lp = orig_line_starts[i];
-                while (*lp && *lp != '\n' && *lp != '\r' && l_len < (int)sizeof(line_buf) - 1) {
-                    line_buf[l_len++] = *lp++;
-                }
-                line_buf[l_len] = '\0';
-                orig_trimmed[i] = trim_whitespace_copy(line_buf);
-            }
-
-            // Search for contiguous block of actual_s_lines
-            int found_start_line = -1;
-            int found_end_line = -1;
-
-            for (int i = 0; i <= orig_count - actual_s_lines; i++) {
-                int match = 1;
-                for (int j = 0; j < actual_s_lines; j++) {
-                    if (strcmp(orig_trimmed[i + j], s_lines[j]) != 0) {
-                        match = 0;
-                        break;
-                    }
-                }
-                if (match) {
-                    found_start_line = i;
-                    found_end_line = i + actual_s_lines;
-                    break;
-                }
-            }
-
-            if (found_start_line != -1) {
-                match_start = (char *)orig_line_starts[found_start_line];
-                if (found_end_line < orig_count) {
-                    match_end = (char *)orig_line_starts[found_end_line];
-                } else {
-                    match_end = buf + strlen(buf);
-                }
-            }
-
-            // Cleanup fallback allocations
-            for (int i = 0; i < actual_s_lines; i++) free(s_lines[i]);
-            free(s_lines);
-            free(s_dup);
-            for (int i = 0; i < orig_count; i++) free(orig_trimmed[i]);
-            free(orig_trimmed);
-            free(orig_line_starts);
-            free(b_line_starts);
-            free(b_trimmed);
-        }
+        if (!start) return "SEARCH block not found";
+        /* the newline after the match stays, unless the lines are being deleted */
+        if (!*replace && *end == '\n') end++;
     }
 
-    if (!match_start) {
-        fprintf(stderr, "[PATCH ERROR] SEARCH block not found in %s\n", path);
-        free(buf);
+    Buffer result;
+    buf_init(&result, strlen(*data) + strlen(replace) + 1);
+    buf_append(&result, *data, start - *data);
+    buf_append(&result, replace, strlen(replace));
+    buf_append(&result, end, strlen(end));
+    free(*data);
+    *data = result.data;
+    return NULL;
+}
+
+static void stage_patch(Changes *changes, const char *path, const char *search, const char *replace) {
+    Staged *file = stage(changes, path);
+    if (!file) return;
+    if (!file->data) {
+        add_error(changes, "cannot open the file", path, NULL);
         return;
     }
+    const char *problem = patch_text(&file->data, search, replace);
+    if (problem) add_error(changes, problem, path, search);
+    else if (!file->label) file->label = "PATCHED";
+}
 
-    if (!match_end) {
-        match_end = match_start + strlen(search);
+static void commit_changes(Changes *changes) {
+    for (int i = 0; i < changes->count; i++) {
+        Staged *file = &changes->files[i];
+        if (!file->label) continue;
+        if (!file->data) {
+            if (remove(file->path) != 0) { perror(file->path); continue; }
+        } else {
+            ensure_dirs(file->path);
+            FILE *f = fopen(file->path, "wb");
+            if (!f) { printf("[PATCH ERROR] Cannot write %s\n", file->path); continue; }
+            fwrite(file->data, 1, strlen(file->data), f);
+            fclose(f);
+        }
+        printf("[%s] %s\n", file->label, file->path);
     }
-
-    FILE *out = fopen(path, "wb");
-    fwrite(buf, 1, match_start - buf, out);
-    fwrite(replace, 1, strlen(replace), out);
-    fwrite(match_end, 1, strlen(match_end), out);
-    fclose(out);
-    free(buf);
-    printf("[PATCHED] %s\n", path);
 }
 
 /* Parse <CREATE>, <PATCH>, and <DELETE> tags from model output */
@@ -1234,8 +1227,12 @@ static char *extract_prose(const char *reply) {
     return cleaned;
 }
 
-static int apply_actions(const char *reply, const char *only_file) {
+/* Writes the reply's changes, all or none. errors says what stopped them. */
+static int apply_actions(const char *reply, const char *only_file, int truncated, Buffer *errors) {
     int count = 0;
+    static Changes changes;
+    changes.count = 0;
+    buf_init(&changes.errors, 512);
     const char *p = reply;
     while (*p) {
         if (at_line_start(reply, p) && strncmp(p, "<CREATE path=", 13) == 0 && (p[13] == '"' || p[13] == '\'')) {
@@ -1255,7 +1252,12 @@ static int apply_actions(const char *reply, const char *only_file) {
             size_t len = end - body;
             if (len > 0 && body[len - 1] == '\n') len--;
             if (len > 0 && body[len - 1] == '\r') len--;
-            write_file(path, body, len);
+            Staged *file = stage(&changes, path);
+            if (file) {
+                free(file->data);
+                file->data = strndup(body, len);
+                file->label = "CREATED/WROTE";
+            }
             count++;
             p = end + 9;
         } else if (at_line_start(reply, p) && strncmp(p, "<PATCH path=", 12) == 0 && (p[12] == '"' || p[12] == '\'')) {
@@ -1268,12 +1270,16 @@ static int apply_actions(const char *reply, const char *only_file) {
             const char *s_start = strstr(q, "<<<<<<< SEARCH\n");
             const char *sep     = strstr(q, "\n=======\n");
             const char *r_end   = strstr(q, "\n>>>>>>> REPLACE");
-            if (!s_start || !sep || !r_end) break;
+            if (!s_start || !sep || !r_end || sep < s_start + 15 || r_end < sep + 8) {
+                /* a cut-off reply ends in half a block, which is simply skipped */
+                if (!truncated) add_error(&changes, "the patch block is malformed", path, NULL);
+                break;
+            }
             s_start += 15;
             char *search  = strndup(s_start, sep - s_start);
             /* an empty replacement puts REPLACE directly after the separator */
             char *replace = strndup(sep + 9, r_end > sep + 9 ? r_end - (sep + 9) : 0);
-            patch_file(path, search, replace);
+            stage_patch(&changes, path, search, replace);
             free(search);
             free(replace);
             count++;
@@ -1285,8 +1291,11 @@ static int apply_actions(const char *reply, const char *only_file) {
             if (!q) break;
             char path[512];
             snprintf(path, sizeof(path), "%.*s", (int)(q - p), p);
-            if (!strstr(path, "..") && path[0] != '/' && remove(path) == 0) {
-                printf("[DELETED] %s\n", path);
+            Staged *file = stage(&changes, path);
+            if (file && file->data) {
+                free(file->data);
+                file->data = NULL;
+                file->label = "DELETED";
                 count++;
             }
             p = q + 1;
@@ -1294,15 +1303,18 @@ static int apply_actions(const char *reply, const char *only_file) {
             /* a patch with no <PATCH path> wrapper: only safe when there is one candidate file */
             const char *sep   = strstr(p, "\n=======\n");
             const char *r_end = strstr(p, "\n>>>>>>> REPLACE");
-            if (!sep || !r_end || r_end < sep) break;
+            if (!sep || !r_end || r_end < sep + 8) {
+                if (!truncated) add_error(&changes, "the patch block is malformed", only_file, NULL);
+                break;
+            }
             if (only_file[0]) {
                 char *search  = strndup(p + 15, sep - (p + 15));
                 char *replace = strndup(sep + 9, r_end > sep + 9 ? r_end - (sep + 9) : 0);
-                patch_file(only_file, search, replace);
+                stage_patch(&changes, only_file, search, replace);
                 free(search);
                 free(replace);
             } else {
-                printf("[PATCH ERROR] A patch did not name its file, so it was skipped.\n");
+                add_error(&changes, "a patch did not name its file", "unknown", NULL);
             }
             count++;
             p = r_end + 16;
@@ -1310,6 +1322,9 @@ static int apply_actions(const char *reply, const char *only_file) {
             p++;
         }
     }
+    if (changes.errors.len == 0) commit_changes(&changes);
+    for (int i = 0; i < changes.count; i++) free(changes.files[i].data);
+    *errors = changes.errors;
     return count;
 }
 
@@ -1952,6 +1967,61 @@ static void on_input_drag_types(void *self, void *command) {
     set_object(self, "unregisterDraggedTypes", NULL);
 }
 
+/* Attaches files or a picture from the clipboard; returns 0 if it held neither */
+static int attach_clipboard(void) {
+    void *board = get(CLS("NSPasteboard"), "generalPasteboard");
+    int before = g_attached_count;
+    
+    // Check for file URLs or file paths on pasteboard
+    void *paths = MSG(void *, void *)(board, SEL_("propertyListForType:"), string("NSFilenamesPboardType"));
+    for (long i = 0; paths && i < MSG(long)(paths, SEL_("count")); i++) {
+        void *path = MSG(void *, long)(paths, SEL_("objectAtIndex:"), i);
+        attach_path(MSG(const char *)(path, SEL_("UTF8String")));
+    }
+    if (!paths) {
+        void *url = MSG(void *, void *)(board, SEL_("stringForType:"), string("public.file-url"));
+        if (url) {
+            void *parsed = MSG(void *, void *)(CLS("NSURL"), SEL_("URLWithString:"), url);
+            if (parsed) attach_path(MSG(const char *)(get(parsed, "path"), SEL_("UTF8String")));
+        }
+    }
+    
+    /* copied text often carries a picture of itself too, which must paste as text */
+    if (g_attached_count == before && !MSG(void *, void *)(board, SEL_("stringForType:"), string("public.utf8-plain-text"))) {
+        void *data = MSG(void *, void *)(board, SEL_("dataForType:"), string("public.png"));
+        if (!data) {
+            void *tiff = MSG(void *, void *)(board, SEL_("dataForType:"), string("public.tiff"));
+            if (tiff) {
+                void *picture = MSG(void *, void *)(CLS("NSBitmapImageRep"), SEL_("imageRepWithData:"), tiff);
+                if (picture) {
+                    data = MSG(void *, unsigned long, void *)(picture, SEL_("representationUsingType:properties:"),
+                                                              4, get(CLS("NSDictionary"), "dictionary"));
+                }
+            }
+        }
+        if (data) {
+            char path[256];
+            snprintf(path, sizeof(path), "/tmp/coworker-%d-%lld-pasted.png", (int)getpid(), now_ms());
+            if (MSG(signed char, void *, signed char)(data, SEL_("writeToFile:atomically:"), string(path), 1)) {
+                attach_path(path);
+            }
+        }
+    }
+
+    return g_attached_count > before;
+}
+
+/* The Edit menu's Paste. NSTextView disables its own for a clipboard holding only a
+   picture, so this is handled here and text is passed on as a normal paste. */
+static void on_paste(void *self, void *command, void *sender) {
+    void *window = get(g_app, "keyWindow");
+    if (window && get(window, "firstResponder") == g_input && attach_clipboard()) {
+        layout_input();
+        return;
+    }
+    MSG(signed char, void *, void *, void *)(g_app, SEL_("sendAction:to:from:"), SEL_("paste:"), NULL, sender);
+}
+
 /* Grow the input up to four lines and give the rest of the window to the messages */
 static void layout_input(void) {
     const char *text = MSG(const char *)(get(g_input, "string"), SEL_("UTF8String"));
@@ -2362,9 +2432,13 @@ static int run_native_window(const char *exe_path, const char *folder) {
     register_class(drop);
     void *text_box = new_class(CLS("NSTextView"), "PromptTextView", 0);
     add_method(text_box, SEL_("updateDragTypeRegistration"), (void (*)(void))on_input_drag_types, "v@:");
+
     register_class(text_box);
     void *type = new_class(CLS("NSObject"), "ChatController", 0);
     add_method(type, SEL_("attach:"), (void (*)(void))on_attach, "v@:@");
+    add_method(type, SEL_("pasteInput:"), (void (*)(void))on_paste, "v@:@");
+    /* keeps Paste working inside the API key dialog */
+    add_method(type, SEL_("worksWhenModal"), (void (*)(void))on_flipped, "c@:");
     add_method(type, SEL_("removeAttachment:"), (void (*)(void))on_remove, "v@:@");
     add_method(type, SEL_("send:"), (void (*)(void))on_send, "v@:@");
     add_method(type, SEL_("showKeys:"), (void (*)(void))on_keys, "v@:@");
@@ -2378,13 +2452,14 @@ static int run_native_window(const char *exe_path, const char *folder) {
 
     /* Edit menu, so copy and paste shortcuts work */
     static const char *ITEMS[][3] = {{"Undo", "undo:", "z"}, {"Cut", "cut:", "x"}, {"Copy", "copy:", "c"},
-        {"Paste", "paste:", "v"}, {"Select All", "selectAll:", "a"}, {"Close", "performClose:", "w"}, {"Quit", "terminate:", "q"}};
+        {"Paste", "pasteInput:", "v"}, {"Select All", "selectAll:", "a"}, {"Close", "performClose:", "w"}, {"Quit", "terminate:", "q"}};
     void *bar = get(get(CLS("NSMenu"), "alloc"), "init");
     void *holder = get(get(CLS("NSMenuItem"), "alloc"), "init");
     void *edit = MSG(void *, void *)(get(CLS("NSMenu"), "alloc"), SEL_("initWithTitle:"), string("Edit"));
     for (int i = 0; i < 7; i++) {
-        MSG(void *, void *, void *, void *)(edit, SEL_("addItemWithTitle:action:keyEquivalent:"),
-                                            string(ITEMS[i][0]), SEL_(ITEMS[i][1]), string(ITEMS[i][2]));
+        void *item = MSG(void *, void *, void *, void *)(edit, SEL_("addItemWithTitle:action:keyEquivalent:"),
+                                                         string(ITEMS[i][0]), SEL_(ITEMS[i][1]), string(ITEMS[i][2]));
+        if (strcmp(ITEMS[i][1], "pasteInput:") == 0) set_object(item, "setTarget:", g_controller);
     }
     set_object(holder, "setSubmenu:", edit);
     set_object(bar, "addItem:", holder);
@@ -2807,9 +2882,39 @@ int main(int argc, char **argv) {
         }
         free(cleaned);
 
-        if (apply_actions(reply, only_file) == 0 && !has_prose) {
+        Buffer errors;
+        int actions = apply_actions(reply, only_file, truncated, &errors);
+        if (errors.len) {
+            /* nothing was written, so the model can redo the whole set against the same files */
+            print_status("Patch did not match, asking the model to correct it...");
+            Buffer retry;
+            buf_init(&retry, user_msg.len + strlen(reply) + errors.len + 512);
+            buf_append(&retry, user_msg.data, user_msg.len);
+            const char *parts[] = {"\nYOUR PREVIOUS REPLY:\n", reply,
+                "\nIT COULD NOT BE APPLIED AND NO FILE WAS CHANGED:\n", errors.data,
+                "Send every action block again. Copy each SEARCH block character for character from "
+                "PROJECT FILES, with enough lines to appear exactly once.\n"};
+            for (int i = 0; i < 5; i++) buf_append(&retry, parts[i], strlen(parts[i]));
+
+            char retry_model[128];
+            snprintf(retry_model, sizeof(retry_model), "%s", used_model);
+            truncated = 0;
+            char *second = call_model(retry_model, sys_prompt, retry.data, MAX_OUTPUT_TOKENS, &used_model, &truncated);
+            free(retry.data);
+            if (g_cancel_requested) return 130;
+            if (!second) return 1;
+
+            Buffer retry_errors;
+            actions = apply_actions(second, only_file, truncated, &retry_errors);
+            if (actions == 0 || retry_errors.len) {
+                printf("%sNo files were changed.\n", retry_errors.len ? retry_errors.data : errors.data);
+            }
+            free(retry_errors.data);
+            free(second);
+        } else if (actions == 0 && !has_prose) {
             printf("[NO ACTIONS PARSED] Raw model reply:\n%s\n", reply);
         }
+        free(errors.data);
     }
     if (truncated) printf("[TRUNCATED] Incomplete edits were skipped.\n");
     printf("\n[DONE]\n");
