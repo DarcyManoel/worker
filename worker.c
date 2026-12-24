@@ -473,6 +473,7 @@ static const char *image_mime(const char *path) {
     if (strcasecmp(dot, ".jpg") == 0 || strcasecmp(dot, ".jpeg") == 0) return "image/jpeg";
     if (strcasecmp(dot, ".webp") == 0) return "image/webp";
     if (strcasecmp(dot, ".gif") == 0) return "image/gif";
+    if (strcasecmp(dot, ".svg") == 0) return "image/svg+xml";
     return NULL;
 }
 
@@ -1534,39 +1535,165 @@ static void *markdown_string(const char *text) {
     return out;
 }
 
+#define CARD_W 110.0
+#define CARD_H 72.0
+#define CARD_GAP 8.0
+
+static char *g_attached[MAX_ATTACHMENTS];
+static int g_attached_count = 0;
+static char **g_sent = NULL; /* snapshots of every file sent, so each can be reopened as it was */
+static int g_sent_count = 0;
+
+static const char *file_name(const char *path) {
+    const char *slash = strrchr(path, '/');
+    return slash ? slash + 1 : path;
+}
+
+static int copy_file(const char *from, const char *to) {
+    FILE *in = fopen(from, "rb");
+    FILE *out = in ? fopen(to, "wb") : NULL;
+    char chunk[8192];
+    size_t n;
+    while (out && (n = fread(chunk, 1, sizeof(chunk), in)) > 0) fwrite(chunk, 1, n, out);
+    if (in) fclose(in);
+    if (!out) return 0;
+    fclose(out);
+    return 1;
+}
+
+/* Returns a text file's contents, or NULL if it is binary, unreadable or over 512 KB */
+static char *attachment_text(const char *path) {
+    size_t limit = 512 * 1024;
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    char *text = malloc(limit + 2);
+    size_t size = fread(text, 1, limit + 1, f);
+    fclose(f);
+    if (size > limit || memchr(text, 0, size)) {
+        free(text);
+        return NULL;
+    }
+    text[size] = '\0';
+    return text;
+}
+
+static void describe_file(const char *path, char *out, size_t size) {
+    struct stat st;
+    if (stat(path, &st) != 0) {
+        snprintf(out, size, "Unavailable");
+        return;
+    }
+    char bytes[32];
+    if (st.st_size < 1024) snprintf(bytes, sizeof(bytes), "%lld B", (long long)st.st_size);
+    else if (st.st_size < 1048576) snprintf(bytes, sizeof(bytes), "%.1f KB", st.st_size / 1024.0);
+    else snprintf(bytes, sizeof(bytes), "%.1f MB", st.st_size / 1048576.0);
+
+    char *text = attachment_text(path);
+    if (!text) {
+        snprintf(out, size, "%s", bytes);
+        return;
+    }
+    long lines = 0;
+    size_t length = strlen(text);
+    for (size_t i = 0; i < length; i++) lines += text[i] == '\n';
+    if (length && text[length - 1] != '\n') lines++;
+    snprintf(out, size, "%ld line%s \u00b7 %s", lines, lines == 1 ? "" : "s", bytes);
+    free(text);
+}
+
+/* A filled, rounded box; the caller owns it */
+static void *make_box(double x, double y, double w, double h, void *fill, double border) {
+    void *box = make_view("NSBox", x, y, w, h);
+    set_long(box, "setBoxType:", 4);
+    set_long(box, "setTitlePosition:", 0);
+    MSG(void, double)(box, SEL_("setBorderWidth:"), border);
+    MSG(void, double)(box, SEL_("setCornerRadius:"), 8);
+    MSG(void, UiSize)(box, SEL_("setContentViewMargins:"), (UiSize){0, 0});
+    set_object(box, "setFillColor:", fill);
+    set_object(box, "setBorderColor:", color("separatorColor"));
+    return box;
+}
+
+static void add_card_line(void *card, const char *text, const char *tint, double y) {
+    void *label = make_label(text, 11);
+    set_object(label, "setTextColor:", color(tint));
+    set_long(get(label, "cell"), "setLineBreakMode:", 5);
+    set_bool(label, "setUsesSingleLineMode:", 1);
+    set_bool(label, "setSelectable:", 0);
+    set_frame(label, 8, y, CARD_W - 16, 16);
+    set_object(get(card, "contentView"), "addSubview:", label);
+}
+
+/* A picture for images, otherwise the name with line count and size */
+static void *make_card(const char *path) {
+    void *card = make_box(0, 0, CARD_W, CARD_H, color("unemphasizedSelectedContentBackgroundColor"), 1);
+    void *image = image_mime(path)
+        ? MSG(void *, void *)(get(CLS("NSImage"), "alloc"), SEL_("initWithContentsOfFile:"), string(path)) : NULL;
+    if (image) {
+        void *view = make_view("NSImageView", 4, 4, CARD_W - 8, CARD_H - 8);
+        set_object(view, "setImage:", image);
+        set_long(view, "setImageScaling:", 3);
+        get(view, "unregisterDraggedTypes"); /* drops must still reach the window */
+        set_object(get(card, "contentView"), "addSubview:", view);
+        get(view, "release");
+        get(image, "release");
+    } else {
+        char details[64];
+        describe_file(path, details, sizeof(details));
+        add_card_line(card, file_name(path), "labelColor", CARD_H - 30);
+        add_card_line(card, details, "secondaryLabelColor", 14);
+    }
+    return card;
+}
+
+/* An invisible button over the whole card takes clicks and hovering */
+static void *add_card_button(void *card, const char *action, long tag, const char *class_name, const char *path) {
+    void *button = make_view(class_name, 0, 0, CARD_W, CARD_H);
+    set_object(button, "setTitle:", string(""));
+    set_bool(button, "setTransparent:", 1);
+    set_object(button, "setTarget:", g_controller);
+    set_object(button, "setAction:", SEL_(action));
+    set_long(button, "setTag:", tag);
+    set_object(button, "setToolTip:", string(file_name(path)));
+    set_object(get(card, "contentView"), "addSubview:", button);
+    get(button, "autorelease");
+    return button;
+}
+
+/* Right-aligned rows of cards above a sent message */
+static void add_sent_cards(void) {
+    int per_row = (int)((WIDTH - 32 + CARD_GAP) / (CARD_W + CARD_GAP));
+    for (int i = 0; i < g_attached_count; i++) {
+        char snapshot[1200];
+        snprintf(snapshot, sizeof(snapshot), "/tmp/coworker-%d-sent%d-%s",
+                 (int)getpid(), g_sent_count, file_name(g_attached[i]));
+        g_sent = realloc(g_sent, (g_sent_count + 1) * sizeof(char *));
+        g_sent[g_sent_count] = strdup(copy_file(g_attached[i], snapshot) ? snapshot : g_attached[i]);
+
+        int column = i % per_row;
+        int in_row = g_attached_count - (i - column);
+        if (in_row > per_row) in_row = per_row;
+        double x = WIDTH - 16 - (in_row - column) * (CARD_W + CARD_GAP) + CARD_GAP;
+
+        /* the card shows the original's name, not the snapshot's */
+        void *card = make_card(g_attached[i]);
+        set_frame(card, x, g_message_top, CARD_W, CARD_H);
+        add_card_button(card, "openAttachment:", g_sent_count++, "CardButton", g_attached[i]);
+        set_object(g_list, "addSubview:", card);
+        get(card, "release");
+        if (column == in_row - 1) g_message_top += CARD_H + CARD_GAP;
+    }
+}
+
 /* kind: 0 assistant bubble, 1 user bubble, 2 muted note under the user bubble, 3 Markdown reply */
 static void add_message(const char *text, int kind) {
-    // If kind == 1, text may contain attached files appended after newlines with paperclip icons.
-    // Let's separate the main message text from the attachment filenames if any.
-    char msg_text_buf[8192];
-    snprintf(msg_text_buf, sizeof(msg_text_buf), "%s", text);
+    /* the paperclip lines are for history; on screen the cards replace them */
+    const char *clip = kind == 1 && g_attached_count ? strstr(text, "\n\U0001F4CE ") : NULL;
+    char *body = strndup(text, clip ? (size_t)(clip - text) : strlen(text));
+    if (kind == 1) add_sent_cards();
 
-    char *att_ptr = NULL;
-    if (kind == 1) {
-        att_ptr = strstr(msg_text_buf, "\n\U0001F4CE ");
-        if (att_ptr) {
-            *att_ptr = '\0';
-            att_ptr += 1; // point to the attachments part
-        }
-    }
-
-    int att_count = 0;
-    char *att_lines[MAX_ATTACHMENTS];
-    if (att_ptr) {
-        char *p = att_ptr;
-        while (*p && att_count < MAX_ATTACHMENTS) {
-            while (*p == '\n') p++;
-            if (!*p) break;
-            if (strncmp(p, "\U0001F4CE ", 5) == 0) p += 5;
-            char *line_end = strchr(p, '\n');
-            if (line_end) *line_end = '\0';
-            att_lines[att_count++] = p;
-            if (!line_end) break;
-            p = line_end + 1;
-        }
-    }
-
-    void *label = make_label(kind == 3 ? "" : msg_text_buf, kind == 2 ? 11 : 13);
+    void *label = make_label(kind == 3 ? "" : body, kind == 2 ? 11 : 13);
+    free(body);
     set_bool(label, "setSelectable:", 1);
     if (kind == 2) {
         set_bool(label, "setEditable:", 0);
@@ -1585,62 +1712,7 @@ static void add_message(const char *text, int kind) {
         set_frame(label, 24, g_message_top - 6, WIDTH - 48, size.h);
         set_object(g_list, "addSubview:", label);
         g_message_top += size.h + 6;
-    } else if (kind == 1 && att_count > 0) {
-        // User message with attachments: render attachment cards above the text bubble
-        double card_w = 160;
-        double card_h = 36;
-        double spacing = 6;
-        double total_attachments_h = att_count * card_h + (att_count - 1) * spacing;
 
-        // Text bubble below attachments
-        double bubble_w = size.w + 24;
-        if (bubble_w < 120) bubble_w = 120;
-        double bubble_h = size.h + 16;
-        double total_block_h = total_attachments_h + 8 + bubble_h;
-
-        // Container view or individual views aligned to the right
-        double right_x = WIDTH - 16;
-
-        // Add attachment cards stacked above
-        double current_y = g_message_top;
-        for (int i = 0; i < att_count; i++) {
-            double c_x = right_x - card_w;
-            void *card = make_view("NSBox", c_x, current_y, card_w, card_h);
-            set_long(card, "setBoxType:", 4);
-            set_long(card, "setTitlePosition:", 0);
-            MSG(void, double)(card, SEL_("setBorderWidth:"), 1);
-            MSG(void, double)(card, SEL_("setCornerRadius:"), 8);
-            MSG(void, UiSize)(card, SEL_("setContentViewMargins:"), (UiSize){0, 0});
-            set_object(card, "setFillColor:", color("unemphasizedSelectedContentBackgroundColor"));
-            set_object(card, "setBorderColor:", color("separatorColor"));
-
-            void *name_lbl = make_label(att_lines[i], 11);
-            set_object(name_lbl, "setTextColor:", color("labelColor"));
-            set_long(get(name_lbl, "cell"), "setLineBreakMode:", 5);
-            set_bool(name_lbl, "setUsesSingleLineMode:", 1);
-            set_frame(name_lbl, 10, (card_h - 16) / 2, card_w - 20, 16);
-            set_object(get(card, "contentView"), "addSubview:", name_lbl);
-
-            set_object(g_list, "addSubview:", card);
-            current_y += card_h + spacing;
-        }
-
-        // Add text bubble below attachments
-        double bubble_x = right_x - bubble_w;
-        void *bubble = make_view("NSBox", bubble_x, current_y + 2, bubble_w, bubble_h);
-        set_long(bubble, "setBoxType:", 4);
-        set_long(bubble, "setTitlePosition:", 0);
-        MSG(void, double)(bubble, SEL_("setBorderWidth:"), 0);
-        MSG(void, double)(bubble, SEL_("setCornerRadius:"), 12);
-        MSG(void, UiSize)(bubble, SEL_("setContentViewMargins:"), (UiSize){0, 0});
-        set_object(bubble, "setFillColor:", color("systemBlueColor"));
-        set_object(label, "setTextColor:", color("whiteColor"));
-
-        set_frame(label, 12, 8, size.w, size.h);
-        set_object(get(bubble, "contentView"), "addSubview:", label);
-        set_object(g_list, "addSubview:", bubble);
-
-        g_message_top += total_block_h + 18;
     } else {
         double bubble_w = size.w + 24;
         double total_h = size.h;
@@ -1810,16 +1882,11 @@ static const char *grouped(long number, char *out, size_t size) {
 
 /* ---- Attachment chips, drag and drop ---- */
 
-static char *g_attached[MAX_ATTACHMENTS];
-static int g_attached_count = 0;
 static void *g_chips[MAX_ATTACHMENTS];
+static void *g_overlays[MAX_ATTACHMENTS];
+static int g_chips_stale = 0; /* set when the list changes, so typing does not reload pictures */
 static void *g_content;
 static void layout_input(void);
-
-static const char *file_name(const char *path) {
-    const char *slash = strrchr(path, '/');
-    return slash ? slash + 1 : path;
-}
 
 static void attach_path(const char *path) {
     if (!path || !*path || path[strlen(path) - 1] == '/' || strchr(path, '\n')) return;
@@ -1842,60 +1909,125 @@ static void attach_path(const char *path) {
         if (strcmp(g_attached[i], copy) == 0) return;
     }
     g_attached[g_attached_count++] = strdup(copy);
+    g_chips_stale = 1;
 }
 
-/* Lay the attachment bubbles out as floating square-ish cards above the input box */
+/* Lay the attachment cards out above the input box */
 static double show_chips(double bottom) {
-    for (int i = 0; i < MAX_ATTACHMENTS; i++) {
-        if (g_chips[i]) set_object(g_chips[i], "removeFromSuperview", NULL);
-        g_chips[i] = NULL;
+    if (g_chips_stale) {
+        for (int i = 0; i < MAX_ATTACHMENTS; i++) {
+            if (g_chips[i]) set_object(g_chips[i], "removeFromSuperview", NULL);
+            g_chips[i] = NULL;
+        }
+        for (int i = 0; i < g_attached_count; i++) {
+            void *card = make_card(g_attached[i]);
+
+            /* greys the card and shows the cross while hovered */
+            void *shade = MSG(void *, double, double)(CLS("NSColor"), SEL_("colorWithWhite:alpha:"), 0.35, 0.82);
+            void *overlay = make_box(0, 0, CARD_W, CARD_H, shade, 0);
+            void *cross = make_label("\u00d7", 30);
+            set_object(cross, "setTextColor:", color("whiteColor"));
+            set_bool(cross, "setSelectable:", 0);
+            UiSize size = text_size(cross, CARD_W);
+            set_frame(cross, (CARD_W - size.w) / 2, (CARD_H - size.h) / 2, size.w, size.h);
+            set_object(get(overlay, "contentView"), "addSubview:", cross);
+            set_bool(overlay, "setHidden:", 1);
+            set_object(get(card, "contentView"), "addSubview:", overlay);
+            get(overlay, "release");
+            g_overlays[i] = overlay;
+
+            void *button = add_card_button(card, "removeAttachment:", i, "HoverButton", g_attached[i]);
+            /* mouse entered and exited, always active, following the visible area */
+            void *area = MSG(void *, UiRect, unsigned long, void *, void *)(get(CLS("NSTrackingArea"), "alloc"),
+                SEL_("initWithRect:options:owner:userInfo:"), (UiRect){0, 0, 0, 0}, 0x01 | 0x80 | 0x200, button, NULL);
+            set_object(button, "addTrackingArea:", area);
+            get(area, "release");
+
+            set_object(g_content, "addSubview:", card);
+            get(card, "autorelease"); /* the cross removes its own card, so free it later */
+            g_chips[i] = card;
+        }
+        g_chips_stale = 0;
     }
     if (g_attached_count == 0) return 0;
 
     double x = 48, y = bottom;
-    double card_w = 110, card_h = 56;
-    double spacing = 8;
-
     for (int i = 0; i < g_attached_count; i++) {
-        if (x + card_w > WIDTH - 16) {
+        if (x + CARD_W > WIDTH - 16) {
             x = 48;
-            y += card_h + spacing;
+            y += CARD_H + CARD_GAP;
         }
-        
-        // Create container NSBox for the floating card
-        void *card = make_view("NSBox", x, y, card_w, card_h);
-        set_long(card, "setBoxType:", 4);
-        set_long(card, "setTitlePosition:", 0);
-        MSG(void, double)(card, SEL_("setBorderWidth:"), 1);
-        MSG(void, double)(card, SEL_("setCornerRadius:"), 8);
-        MSG(void, UiSize)(card, SEL_("setContentViewMargins:"), (UiSize){0, 0});
-        set_object(card, "setFillColor:", color("unemphasizedSelectedContentBackgroundColor"));
-        set_object(card, "setBorderColor:", color("separatorColor"));
-
-        // File name label inside card
-        void *name_lbl = make_label(file_name(g_attached[i]), 11);
-        set_object(name_lbl, "setTextColor:", color("labelColor"));
-        set_long(get(name_lbl, "cell"), "setLineBreakMode:", 5);
-        set_bool(name_lbl, "setUsesSingleLineMode:", 1);
-        set_frame(name_lbl, 8, 8, card_w - 24, 16);
-        set_object(get(card, "contentView"), "addSubview:", name_lbl);
-
-        // Delete 'x' button
-        void *del_btn = make_button("\u00d7", g_controller, "removeAttachment:", card_w - 24, card_h - 24, 20, 20);
-        set_object(del_btn, "setFont:", font(14));
-        set_long(del_btn, "setTag:", i);
-        set_object(get(card, "contentView"), "addSubview:", del_btn);
-
-        set_object(g_content, "addSubview:", card);
-        g_chips[i] = card;
-        x += card_w + spacing;
+        set_frame(g_chips[i], x, y, CARD_W, CARD_H);
+        x += CARD_W + CARD_GAP;
     }
-    return y - bottom + card_h + spacing;
+    return y - bottom + CARD_H + CARD_GAP;
+}
+
+static void on_hover(void *self, void *command, void *event) {
+    set_bool(g_overlays[MSG(long)(self, SEL_("tag"))], "setHidden:", 0);
+}
+
+static void on_hover_end(void *self, void *command, void *event) {
+    set_bool(g_overlays[MSG(long)(self, SEL_("tag"))], "setHidden:", 1);
+}
+
+static void on_card_cursor(void *self, void *command) {
+    MSG(void, UiRect, void *)(self, SEL_("addCursorRect:cursor:"), (UiRect){0, 0, CARD_W, CARD_H},
+                              get(CLS("NSCursor"), "pointingHandCursor"));
+}
+
+/* Shows a sent attachment in its own window */
+static void on_open_attachment(void *self, void *command, void *sender) {
+    long index = MSG(long)(sender, SEL_("tag"));
+    if (index < 0 || index >= g_sent_count) return;
+    const char *path = g_sent[index];
+
+    void *image = image_mime(path)
+        ? MSG(void *, void *)(get(CLS("NSImage"), "alloc"), SEL_("initWithContentsOfFile:"), string(path)) : NULL;
+    char *text = image ? NULL : attachment_text(path);
+    void *content = text ? string(text) : NULL; /* NULL when not UTF-8 */
+    free(text);
+
+    /* anything we cannot show goes to whichever app normally opens it */
+    if (!image && !content) {
+        MSG(signed char, void *)(get(CLS("NSWorkspace"), "sharedWorkspace"), SEL_("openFile:"), string(path));
+        return;
+    }
+
+    void *window = MSG(void *, UiRect, unsigned long, unsigned long, signed char)(get(CLS("NSWindow"), "alloc"),
+        SEL_("initWithContentRect:styleMask:backing:defer:"), (UiRect){0, 0, 640, 520}, 11, 2, 0);
+    const char *name = file_name(path);
+    int skip = 0; /* hide the snapshot prefix from the title */
+    sscanf(name, "coworker-%*d-sent%*d-%n", &skip);
+    set_object(window, "setTitle:", string(name + skip));
+    get(window, "center");
+
+    void *view = make_view(image ? "NSImageView" : "NSScrollView", 0, 0, 640, 520);
+    set_long(view, "setAutoresizingMask:", 18); /* fills the window as it resizes */
+    if (image) {
+        set_object(view, "setImage:", image);
+        set_long(view, "setImageScaling:", 3);
+        get(image, "release");
+    } else {
+        void *box = make_view("NSTextView", 0, 0, 640, 520);
+        set_long(box, "setAutoresizingMask:", 2);
+        set_bool(box, "setVerticallyResizable:", 1);
+        set_bool(box, "setEditable:", 0);
+        set_object(box, "setFont:", code_font());
+        set_object(box, "setString:", content);
+        set_bool(view, "setHasVerticalScroller:", 1);
+        set_object(view, "setDocumentView:", box);
+        get(box, "release");
+    }
+    set_object(window, "setContentView:", view);
+    get(view, "release");
+    set_object(window, "makeKeyAndOrderFront:", NULL);
 }
 
 static void clear_attachments(void) {
     for (int i = 0; i < g_attached_count; i++) free(g_attached[i]);
     g_attached_count = 0;
+    g_chips_stale = 1;
 }
 
 static void on_remove(void *self, void *command, void *sender) {
@@ -1904,6 +2036,7 @@ static void on_remove(void *self, void *command, void *sender) {
     free(g_attached[index]);
     memmove(g_attached + index, g_attached + index + 1, (g_attached_count - index - 1) * sizeof(char *));
     g_attached_count--;
+    g_chips_stale = 1;
     layout_input();
 }
 
@@ -2426,6 +2559,13 @@ static int run_native_window(const char *exe_path, const char *folder) {
     void *button_class = new_class(CLS("NSButton"), "PointerButton", 0);
     add_method(button_class, SEL_("resetCursorRects"), (void (*)(void))on_link_cursor, "v@:");
     register_class(button_class);
+    void *card_class = new_class(CLS("NSButton"), "CardButton", 0);
+    add_method(card_class, SEL_("resetCursorRects"), (void (*)(void))on_card_cursor, "v@:");
+    register_class(card_class);
+    void *hover = new_class(CLS("CardButton"), "HoverButton", 0);
+    add_method(hover, SEL_("mouseEntered:"), (void (*)(void))on_hover, "v@:@");
+    add_method(hover, SEL_("mouseExited:"), (void (*)(void))on_hover_end, "v@:@");
+    register_class(hover);
     void *drop = new_class(CLS("NSView"), "DropView", 0);
     add_method(drop, SEL_("draggingEntered:"), (void (*)(void))on_drag_entered, "Q@:@");
     add_method(drop, SEL_("performDragOperation:"), (void (*)(void))on_drop, "c@:@");
@@ -2440,6 +2580,7 @@ static int run_native_window(const char *exe_path, const char *folder) {
     /* keeps Paste working inside the API key dialog */
     add_method(type, SEL_("worksWhenModal"), (void (*)(void))on_flipped, "c@:");
     add_method(type, SEL_("removeAttachment:"), (void (*)(void))on_remove, "v@:@");
+    add_method(type, SEL_("openAttachment:"), (void (*)(void))on_open_attachment, "v@:@");
     add_method(type, SEL_("send:"), (void (*)(void))on_send, "v@:@");
     add_method(type, SEL_("showKeys:"), (void (*)(void))on_keys, "v@:@");
     add_method(type, SEL_("openFolder:"), (void (*)(void))on_open_folder, "v@:@");
