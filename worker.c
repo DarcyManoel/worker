@@ -1666,7 +1666,7 @@ static int run_native_window(const char *exe_path, const char *folder) {
 
     void *window = MSG(void *, UiRect, unsigned long, unsigned long, signed char)(get(CLS("NSWindow"), "alloc"),
         SEL_("initWithContentRect:styleMask:backing:defer:"), (UiRect){0, 0, WIDTH, HEIGHT}, 7, 2, 0);
-    set_object(window, "setTitle:", string("Coworker AI 3.0"));
+    set_object(window, "setTitle:", string("Worker"));
     set_object(window, "setDelegate:", g_controller);
     get(window, "center");
     void *content = get(window, "contentView");
