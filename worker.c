@@ -1144,7 +1144,8 @@ static int g_is_running = 0;
 static long g_run_number = 0;
 static pid_t g_child = 0;
 static long long g_started_ms;
-static Buffer g_output;
+static Buffer g_output, g_prose;
+static int g_in_prose = 0;
 static char g_used_model[128];
 
 static const char *selected_model(void) {
@@ -1158,10 +1159,118 @@ static void scroll_to_end(void) {
     MSG(void, UiPoint)(g_list, SEL_("scrollPoint:"), (UiPoint){0, height - g_list_height});
 }
 
-/* kind: 0 assistant bubble, 1 user bubble, 2 muted note under the user bubble */
+/* ---- Markdown: built by appending styled pieces, so no character ranges are needed ---- */
+
+static void append_run(void *out, const char *text, size_t length, void *run_font, int is_code) {
+    if (length == 0) return;
+    char *copy = strndup(text, length);
+    void *attributes = get(get(CLS("NSMutableDictionary"), "alloc"), "init");
+    MSG(void, void *, void *)(attributes, SEL_("setObject:forKey:"), run_font, string("NSFont"));
+    MSG(void, void *, void *)(attributes, SEL_("setObject:forKey:"), color("labelColor"), string("NSColor"));
+    if (is_code) {
+        MSG(void, void *, void *)(attributes, SEL_("setObject:forKey:"),
+                                  color("quaternaryLabelColor"), string("NSBackgroundColor"));
+    }
+    void *run = MSG(void *, void *, void *)(get(CLS("NSAttributedString"), "alloc"),
+                                            SEL_("initWithString:attributes:"), string(copy), attributes);
+    set_object(out, "appendAttributedString:", run);
+    get(run, "release");
+    get(attributes, "release");
+    free(copy);
+}
+
+static void *code_font(void) {
+    return MSG(void *, double, double)(CLS("NSFont"), SEL_("monospacedSystemFontOfSize:weight:"), 12, 0);
+}
+
+static void *bold_font(double size) {
+    return MSG(void *, double)(CLS("NSFont"), SEL_("boldSystemFontOfSize:"), size);
+}
+
+/* First occurrence of mark in [from, end), or NULL */
+static const char *find_mark(const char *from, const char *end, const char *mark) {
+    size_t length = strlen(mark);
+    for (const char *p = from; p + length <= end; p++) {
+        if (strncmp(p, mark, length) == 0) return p;
+    }
+    return NULL;
+}
+
+/* One line of text: `code`, **bold** and *italic* */
+static void append_inline(void *out, const char *p, const char *end, void *base) {
+    const char *plain = p;
+    while (p < end) {
+        const char *mark = *p == '`' ? "`" : (p + 1 < end && p[0] == '*' && p[1] == '*') ? "**" : *p == '*' ? "*" : NULL;
+        if (!mark) {
+            p++;
+            continue;
+        }
+        size_t width = strlen(mark);
+        const char *inside = p + width;
+        const char *close = find_mark(inside + 1, end, mark);
+        /* a lone or spaced asterisk, as in "a * b", is ordinary text */
+        if (!close || (*mark == '*' && (*inside == ' ' || close[-1] == ' '))) {
+            p += width;
+            continue;
+        }
+        append_run(out, plain, p - plain, base, 0);
+        if (*mark == '`') {
+            append_run(out, inside, close - inside, code_font(), 1);
+        } else if (width == 2) {
+            append_inline(out, inside, close, bold_font(13));
+        } else {
+            void *italic = MSG(void *, void *, unsigned long)(get(CLS("NSFontManager"), "sharedFontManager"),
+                                                              SEL_("convertFont:toHaveTrait:"), base, 1);
+            append_inline(out, inside, close, italic);
+        }
+        p = close + width;
+        plain = p;
+    }
+    append_run(out, plain, end - plain, base, 0);
+}
+
+static void *markdown_string(const char *text) {
+    void *out = get(get(CLS("NSMutableAttributedString"), "alloc"), "init");
+    int in_code = 0, lines = 0;
+    while (*text) {
+        const char *end = text + strcspn(text, "\n");
+        const char *next = *end ? end + 1 : end;
+        const char *p = text;
+        while (p < end && *p == ' ') p++;
+        if (end - p >= 3 && strncmp(p, "```", 3) == 0) {
+            in_code = !in_code;
+            text = next;
+            continue;
+        }
+        if (lines++) append_run(out, "\n", 1, font(13), 0);
+        if (in_code) {
+            append_run(out, text, end - text, code_font(), 1);
+        } else {
+            size_t hashes = strspn(p, "#");
+            if (hashes > 0 && hashes <= 6 && p[hashes] == ' ') {
+                append_inline(out, p + hashes + 1, end, bold_font(hashes == 1 ? 17 : hashes == 2 ? 15 : 13));
+            } else if (end - p >= 2 && (*p == '-' || *p == '*' || *p == '+') && p[1] == ' ') {
+                append_run(out, text, p - text, font(13), 0); /* keeps nesting */
+                append_run(out, "\u2022  ", strlen("\u2022  "), font(13), 0);
+                append_inline(out, p + 2, end, font(13));
+            } else {
+                append_inline(out, text, end, font(13));
+            }
+        }
+        text = next;
+    }
+    return out;
+}
+
+/* kind: 0 assistant bubble, 1 user bubble, 2 muted note under the user bubble, 3 Markdown reply */
 static void add_message(const char *text, int kind) {
-    void *label = make_label(text, kind == 2 ? 11 : 13);
+    void *label = make_label(kind == 3 ? "" : text, kind == 2 ? 11 : 13);
     set_bool(label, "setSelectable:", 1);
+    if (kind == 3) {
+        /* without this, clicking selectable text drops its styling */
+        set_bool(label, "setAllowsEditingTextAttributes:", 1);
+        set_object(label, "setAttributedStringValue:", markdown_string(text));
+    }
     UiSize size = text_size(label, WIDTH - 110);
     if (kind == 2) {
         set_object(label, "setTextColor:", color("tertiaryLabelColor"));
@@ -1177,7 +1286,7 @@ static void add_message(const char *text, int kind) {
         MSG(void, double)(bubble, SEL_("setCornerRadius:"), 12);
         MSG(void, UiSize)(bubble, SEL_("setContentViewMargins:"), (UiSize){0, 0});
         set_object(bubble, "setFillColor:", color(kind == 1 ? "systemBlueColor" : "unemphasizedSelectedContentBackgroundColor"));
-        set_object(label, "setTextColor:", color(kind == 1 ? "whiteColor" : "labelColor"));
+        if (kind != 3) set_object(label, "setTextColor:", color(kind == 1 ? "whiteColor" : "labelColor"));
         set_frame(label, 12, 8, size.w, size.h);
         set_object(get(bubble, "contentView"), "addSubview:", label);
         set_object(g_list, "addSubview:", bubble);
@@ -1407,7 +1516,17 @@ static void handle_line(void *context) {
         return;
     }
     size_t length = strlen(line);
-    if (strncmp(line, "[STATUS: ", 9) == 0 && length > 10) {
+    if (g_in_prose) {
+        /* keep blank lines and anything that merely looks like a marker */
+        if (strcmp(line, "[/PROSE]") == 0) {
+            g_in_prose = 0;
+        } else if (g_prose.len < 32000) {
+            buf_append(&g_prose, line, length);
+            buf_append(&g_prose, "\n", 1);
+        }
+    } else if (strcmp(line, "[PROSE]") == 0) {
+        g_in_prose = 1;
+    } else if (strncmp(line, "[STATUS: ", 9) == 0 && length > 10) {
         line[length - 1] = '\0';
         set_status(line + 9);
     } else if (strncmp(line, "[SCOUT: ", 8) == 0 || strncmp(line, "[SPEC: ", 7) == 0) {
@@ -1438,7 +1557,10 @@ static void conclude_turn(int code, int stopped) {
     else if (strstr(g_output.data, "[TRUNCATED]")) problem = "Cut off at 8,192 tokens";
     set_running(0);
     /* a failed request gets only the divider; a finished one also shows what it did */
-    if (!stopped && code == 0 && g_output.len) add_message(g_output.data, 0);
+    if (!stopped && code == 0) {
+        if (g_prose.len) add_message(g_prose.data, 3);
+        if (g_output.len) add_message(g_output.data, 0);
+    }
 
     char in[32], out[32], total[32], session[32], text[512];
     long turn_total = (long)g_turn_prompt + g_turn_completion;
@@ -1561,6 +1683,9 @@ static void send_or_stop(void) {
         g_turn++;
         g_turn_prompt = g_turn_completion = 0;
         g_error[0] = '\0';
+        g_prose.len = 0;
+        g_prose.data[0] = '\0';
+        g_in_prose = 0;
         snprintf(g_used_model, sizeof(g_used_model), "%s", model);
         g_started_ms = now_ms();
         set_running(1);
@@ -1625,6 +1750,7 @@ static int run_native_window(const char *exe_path, const char *folder) {
     }
     g_exe_path = exe_path;
     buf_init(&g_output, 8192);
+    buf_init(&g_prose, 8192);
     g_app = get(CLS("NSApplication"), "sharedApplication");
     set_long(g_app, "setActivationPolicy:", 1);
 
@@ -2008,7 +2134,7 @@ int main(int argc, char **argv) {
     }
 
     const char *sys_prompt =
-        "You are an autonomous file-editing and coding agent. When the user asks a question, requests an explanation, or asks for an analysis without requesting file changes, you must reply directly in plain prose so your answer appears in the chat bubble. Do NOT create markdown or text files (like answer.md) to hold your answers. Only output <CREATE>, <PATCH>, or <DELETE> XML action blocks when the user explicitly asks to create, modify, or delete project files. You may optionally include a brief 1-sentence prose summary alongside file actions.\n\n"
+        "You are an autonomous file-editing and coding agent. When the user asks a question, requests an explanation, or asks for an analysis without requesting file changes, you must reply directly in plain prose so your answer appears in the chat bubble. Do NOT create markdown or text files (like answer.md) to hold your answers. Only output <CREATE>, <PATCH>, or <DELETE> XML action blocks when the user explicitly asks to create, modify, or delete project files. You may optionally include a brief 1-sentence prose summary alongside file actions. Format prose with simple Markdown (headings, bold, italics, lists, inline code and fenced code blocks), without tables.\n\n"
         "XML Action Formats (when file modifications are requested):\n"
         "1. Create/overwrite: <CREATE path=\"rel/path\">\nfile contents\n</CREATE>\n"
         "2. Edit existing: <PATCH path=\"rel/path\">\n<<<<<<< SEARCH\nexact old lines\n=======\nnew lines\n>>>>>>> REPLACE\n</PATCH>\n"
@@ -2067,7 +2193,9 @@ int main(int argc, char **argv) {
         }
         char *cleaned = trim_whitespace_copy(prose.data);
         if (cleaned && cleaned[0] != '\0') {
-            printf("%s\n", cleaned);
+            /* the window puts everything between these lines in its own bubble */
+            printf("\n[PROSE]\n%s\n[/PROSE]\n", cleaned);
+            fflush(stdout);
             has_prose = 1;
         }
         free(cleaned);
