@@ -23,6 +23,8 @@
 #define SAFETY_LIMIT 262144            /* 256 KB of generated text, or of a plain response */
 #define RAW_STREAM_LIMIT (8 * 1048576) /* SSE framing is many times larger than its text */
 #define MAX_MODELS 128
+#define HISTORY_TURNS 20
+#define HISTORY_LIMIT 24000 /* bytes of earlier chat sent with each request */
 
 extern char **environ;
 
@@ -646,6 +648,15 @@ static char *call_model(const char *model, const char *system_text, const char *
     return NULL;
 }
 
+/* Earlier turns, set by the window; "it" and "that" in a new message refer to these */
+static void append_history(Buffer *out) {
+    const char *history = getenv("COWORKER_HISTORY");
+    if (!history || !*history) return;
+    const char *heading = "\nEARLIER CONVERSATION (context only; the files shown are current, do not redo past requests):\n";
+    buf_append(out, heading, strlen(heading));
+    buf_append(out, history, strlen(history));
+}
+
 static int is_code_file(const char *name) {
     const char *ext = strrchr(name, '.');
     if (!ext) return 0;
@@ -1001,11 +1012,72 @@ static void patch_file(const char *path, const char *search, const char *replace
 }
 
 /* Parse <CREATE>, <PATCH>, and <DELETE> tags from model output */
+/* Matches a whole leading word or phrase, ignoring case; returns what follows it */
+static const char *after_words(const char *text, const char *words) {
+    size_t length = strlen(words);
+    if (strncasecmp(text, words, length) != 0) return NULL;
+    char next = text[length];
+    if ((next >= 'a' && next <= 'z') || (next >= 'A' && next <= 'Z')) return NULL;
+    text += length;
+    while (*text == ' ' || *text == ',' || *text == '\n') text++;
+    return text;
+}
+
+/* True when the message only asks to be told something. Decided here rather than by
+   the model, so a question can never change files. */
+static int is_question(const char *message) {
+    static const char *FILLERS[] = {"hey", "hi", "ok", "okay", "so", "and", "also", "please",
+                                    "can you", "could you", "would you", "will you"};
+    static const char *OPENERS[] = {"what", "what's", "why", "how", "where", "which", "who", "when",
+        "is", "are", "does", "do you", "describe", "explain", "summarise", "summarize", "tell me",
+        "list", "show me", "review", "analyse", "analyze", "give me an overview", "walk me through"};
+    static const char *SUGGESTIONS[] = {"how about", "what if", "why not", "why don't"};
+    static const char *LINKS[] = {" and ", " then ", ". ", "? ", ", ", "\n"};
+    static const char *EDITS[] = {"fix", "add", "change", "make", "update", "create", "write",
+                                  "remove", "delete", "implement", "rename", "refactor"};
+
+    const char *next;
+    for (int i = 0; i < 12; i++) {
+        if ((next = after_words(message, FILLERS[i])) != NULL) {
+            message = next;
+            i = -1; /* fillers can be stacked: "ok, can you please" */
+        }
+    }
+    for (int i = 0; i < 4; i++) {
+        if (after_words(message, SUGGESTIONS[i])) return 0;
+    }
+    int opens = 0;
+    for (int i = 0; i < 24; i++) {
+        if (after_words(message, OPENERS[i])) opens = 1;
+    }
+    if (!opens) return 0;
+
+    /* "explain the bug and fix it" is a request for changes */
+    for (const char *p = message; *p; p++) {
+        for (int i = 0; i < 6; i++) {
+            size_t length = strlen(LINKS[i]);
+            if (strncasecmp(p, LINKS[i], length) != 0) continue;
+            const char *rest = p + length;
+            if ((next = after_words(rest, "please")) != NULL) rest = next;
+            for (int j = 0; j < 12; j++) {
+                if (after_words(rest, EDITS[j])) return 0;
+            }
+        }
+    }
+    return 1;
+}
+
+/* Action tags count only at the start of a line, so ones quoted mid-sentence are text */
+static int at_line_start(const char *reply, const char *p) {
+    while (p > reply && (p[-1] == ' ' || p[-1] == '\t')) p--;
+    return p == reply || p[-1] == '\n';
+}
+
 static int apply_actions(const char *reply) {
     int count = 0;
     const char *p = reply;
     while (*p) {
-        if (strncmp(p, "<CREATE path=", 13) == 0 && (p[13] == '"' || p[13] == '\'')) {
+        if (at_line_start(reply, p) && strncmp(p, "<CREATE path=", 13) == 0 && (p[13] == '"' || p[13] == '\'')) {
             char quote = p[13];
             p += 14;
             const char *q = strchr(p, quote);
@@ -1025,7 +1097,7 @@ static int apply_actions(const char *reply) {
             write_file(path, body, len);
             count++;
             p = end + 9;
-        } else if (strncmp(p, "<PATCH path=", 12) == 0 && (p[12] == '"' || p[12] == '\'')) {
+        } else if (at_line_start(reply, p) && strncmp(p, "<PATCH path=", 12) == 0 && (p[12] == '"' || p[12] == '\'')) {
             char quote = p[12];
             p += 13;
             const char *q = strchr(p, quote);
@@ -1044,7 +1116,7 @@ static int apply_actions(const char *reply) {
             free(replace);
             count++;
             p = r_end + 15;
-        } else if (strncmp(p, "<DELETE path=", 13) == 0 && (p[13] == '"' || p[13] == '\'')) {
+        } else if (at_line_start(reply, p) && strncmp(p, "<DELETE path=", 13) == 0 && (p[13] == '"' || p[13] == '\'')) {
             char quote = p[13];
             p += 14;
             const char *q = strchr(p, quote);
@@ -1518,13 +1590,13 @@ static void handle_line(void *context) {
     size_t length = strlen(line);
     if (g_in_prose) {
         /* keep blank lines and anything that merely looks like a marker */
-        if (strcmp(line, "[/PROSE]") == 0) {
+        if (strcmp(line, "\x1e[/PROSE]") == 0) {
             g_in_prose = 0;
         } else if (g_prose.len < 32000) {
             buf_append(&g_prose, line, length);
             buf_append(&g_prose, "\n", 1);
         }
-    } else if (strcmp(line, "[PROSE]") == 0) {
+    } else if (strcmp(line, "\x1e[PROSE]") == 0) {
         g_in_prose = 1;
     } else if (strncmp(line, "[STATUS: ", 9) == 0 && length > 10) {
         line[length - 1] = '\0';
@@ -1548,6 +1620,57 @@ static void handle_line(void *context) {
     free(line);
 }
 
+static char *g_history[HISTORY_TURNS]; /* oldest first */
+static int g_history_count = 0;
+static char *g_last_message = NULL;
+
+/* Append at most limit bytes without cutting a UTF-8 character in half */
+static void append_capped(Buffer *out, const char *text, size_t limit) {
+    size_t length = strlen(text);
+    if (length > limit) {
+        length = limit;
+        while (length > 0 && ((unsigned char)text[length] & 0xC0) == 0x80) length--;
+    }
+    buf_append(out, text, length);
+}
+
+/* Keep this turn, then hand the newest turns that fit to the next request process */
+static void remember_turn(int code, int stopped) {
+    if (!g_last_message) return;
+    Buffer turn;
+    buf_init(&turn, 4096);
+    buf_append(&turn, "USER: ", 6);
+    append_capped(&turn, g_last_message, 4000);
+    buf_append(&turn, "\nASSISTANT: ", 12);
+    if (stopped) {
+        append_capped(&turn, "(cancelled before replying)", 100);
+    } else if (code != 0) {
+        append_capped(&turn, "(failed: no reply)", 100);
+    } else {
+        append_capped(&turn, g_prose.data, 6000);
+        if (g_output.len) append_capped(&turn, g_output.data, 1500);
+    }
+    buf_append(&turn, "\n\n", 2);
+
+    if (g_history_count == HISTORY_TURNS) {
+        free(g_history[0]);
+        memmove(g_history, g_history + 1, (HISTORY_TURNS - 1) * sizeof(char *));
+        g_history_count--;
+    }
+    g_history[g_history_count++] = turn.data;
+
+    size_t total = 0;
+    int first = g_history_count;
+    while (first > 0 && total + strlen(g_history[first - 1]) <= HISTORY_LIMIT) {
+        total += strlen(g_history[--first]);
+    }
+    Buffer joined;
+    buf_init(&joined, total + 1);
+    for (int i = first; i < g_history_count; i++) buf_append(&joined, g_history[i], strlen(g_history[i]));
+    setenv("COWORKER_HISTORY", joined.data, 1);
+    free(joined.data);
+}
+
 /* Return the window to its ready state and close the turn with a divider */
 static void conclude_turn(int code, int stopped) {
     const char *problem = NULL;
@@ -1556,6 +1679,7 @@ static void conclude_turn(int code, int stopped) {
     else if (strstr(g_output.data, "[PATCH ERROR]")) problem = "Patch did not apply";
     else if (strstr(g_output.data, "[TRUNCATED]")) problem = "Cut off at 8,192 tokens";
     set_running(0);
+    remember_turn(code, stopped);
     /* a failed request gets only the divider; a finished one also shows what it did */
     if (!stopped && code == 0) {
         if (g_prose.len) add_message(g_prose.data, 3);
@@ -1676,6 +1800,8 @@ static void send_or_stop(void) {
     char key[512];
     if (*text && (load_key(provider_for_model(model), key, sizeof(key)) || prompt_for_key())) {
         add_message(text, 1);
+        free(g_last_message);
+        g_last_message = strdup(text);
         set_object(g_input, "setString:", string(""));
         layout_input();
         g_output.len = 0;
@@ -2067,6 +2193,7 @@ int main(int argc, char **argv) {
         buf_init(&scout_user, scout_ctx.len + 2048);
         buf_append(&scout_user, "PROJECT SIGNATURES:\n", 20);
         buf_append(&scout_user, scout_ctx.data, scout_ctx.len);
+        append_history(&scout_user);
         buf_append(&scout_user, "\nINSTRUCTION:\n", 14);
         buf_append(&scout_user, instruction_buf, strlen(instruction_buf));
 
@@ -2119,7 +2246,8 @@ int main(int argc, char **argv) {
                     }
                 }
                 /* The window shows this line under the user's message */
-                printf("[SCOUT: %s]\n[SPEC: %s]\n", selected ? names.data : "no match, sending all files", spec);
+                printf("[SCOUT: %s]\n[SPEC: %s]\n", selected ? names.data : "no match, sending all files",
+                       is_question(instruction_buf) ? "" : spec);
                 fflush(stdout);
                 free(names.data);
                 if (target_ctx.len > 0) {
@@ -2140,10 +2268,20 @@ int main(int argc, char **argv) {
         "2. Edit existing: <PATCH path=\"rel/path\">\n<<<<<<< SEARCH\nexact old lines\n=======\nnew lines\n>>>>>>> REPLACE\n</PATCH>\n"
         "3. Delete: <DELETE path=\"rel/path\" />\n";
 
+    int question = is_question(instruction_buf);
+    if (question) {
+        sys_prompt =
+            "You are a coding assistant answering a question about the project. Reply in prose only, "
+            "formatted with simple Markdown and without tables. You cannot change, create or delete files "
+            "in this reply, so do not output action blocks or search and replace blocks.";
+        spec[0] = '\0';
+    }
+
     Buffer user_msg;
     buf_init(&user_msg, ctx.len + 2048);
     buf_append(&user_msg, "PROJECT FILES:\n", 15);
     buf_append(&user_msg, ctx.data, ctx.len);
+    append_history(&user_msg);
     buf_append(&user_msg, "\nINSTRUCTION:\n", 14);
     buf_append(&user_msg, instruction_buf, strlen(instruction_buf));
     if (spec[0]) {
@@ -2160,51 +2298,50 @@ int main(int argc, char **argv) {
     if (!reply) return 1;
     printf("[MODEL: %s]\n", used_model);
 
-    int has_prose = 0;
-    {
+    /* \x1e marks our own lines, so a reply quoting "[PROSE]" cannot be mistaken for one */
+    if (question) {
+        /* shown exactly as received; nothing in it is ever applied */
+        printf("\n\x1e[PROSE]\n%s\n\x1e[/PROSE]\n", reply);
+        fflush(stdout);
+    } else {
         Buffer prose;
         buf_init(&prose, strlen(reply) + 1);
         const char *p = reply;
         while (*p) {
-            if (strncmp(p, "<CREATE path=", 13) == 0 && (p[13] == '"' || p[13] == '\'')) {
-                const char *end = strstr(p, "</CREATE>");
-                if (end) p = end + 9;
-                else p++;
-            } else if (strncmp(p, "<PATCH path=", 12) == 0 && (p[12] == '"' || p[12] == '\'')) {
-                const char *end = strstr(p, "</PATCH>");
-                if (end) p = end + 8;
-                else {
-                    const char *alt_end = strstr(p, "\n>>>>>>> REPLACE");
-                    if (alt_end) p = alt_end + 15;
-                    else p++;
+            const char *end = NULL;
+            int line_start = at_line_start(reply, p);
+            if (line_start && strncmp(p, "<CREATE path=", 13) == 0) {
+                if ((end = strstr(p, "</CREATE>")) != NULL) end += 9;
+            } else if (line_start && strncmp(p, "<PATCH path=", 12) == 0) {
+                /* the code being patched may itself contain "</PATCH>", so find REPLACE first */
+                if ((end = strstr(p, "\n>>>>>>> REPLACE")) != NULL) {
+                    end += 16;
+                    const char *tail = json_space(end);
+                    if (strncmp(tail, "</PATCH>", 8) == 0) end = tail + 8;
                 }
-            } else if (strncmp(p, "<DELETE path=", 13) == 0 && (p[13] == '"' || p[13] == '\'')) {
-                const char *end = strstr(p, "</DELETE>");
-                if (end) p = end + 9;
-                else {
-                    const char *q = strchr(p, '>');
-                    if (q) p = q + 1;
-                    else p++;
-                }
+            } else if (line_start && strncmp(p, "<DELETE path=", 13) == 0) {
+                if ((end = strchr(p, '>')) != NULL) end += 1;
+                if (end && strncmp(json_space(end), "</DELETE>", 9) == 0) end = json_space(end) + 9;
+            }
+            if (end) {
+                p = end;
             } else {
                 buf_append(&prose, p, 1);
                 p++;
             }
         }
         char *cleaned = trim_whitespace_copy(prose.data);
-        if (cleaned && cleaned[0] != '\0') {
-            /* the window puts everything between these lines in its own bubble */
-            printf("\n[PROSE]\n%s\n[/PROSE]\n", cleaned);
+        int has_prose = cleaned && cleaned[0] != '\0';
+        if (has_prose) {
+            printf("\n\x1e[PROSE]\n%s\n\x1e[/PROSE]\n", cleaned);
             fflush(stdout);
-            has_prose = 1;
         }
         free(cleaned);
         free(prose.data);
-    }
 
-    int action_count = apply_actions(reply);
-    if (action_count == 0 && !has_prose) {
-        printf("[NO ACTIONS PARSED] Raw model reply:\n%s\n", reply);
+        if (apply_actions(reply) == 0 && !has_prose) {
+            printf("[NO ACTIONS PARSED] Raw model reply:\n%s\n", reply);
+        }
     }
     if (truncated) printf("[TRUNCATED] Incomplete edits were skipped.\n");
     printf("\n[DONE]\n");
