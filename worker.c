@@ -19,6 +19,10 @@
 #define MAX_RESP    (512 * 1024)
 #define DEFAULT_MODEL "gemini-3.5-flash-lite"
 #define SCOUT_GEMINI_MODEL "gemini-3.5-flash-lite"
+#define MAX_OUTPUT_TOKENS 8192
+#define SAFETY_LIMIT 262144            /* 256 KB of generated text, or of a plain response */
+#define RAW_STREAM_LIMIT (8 * 1048576) /* SSE framing is many times larger than its text */
+#define MAX_MODELS 128
 
 extern char **environ;
 
@@ -292,6 +296,9 @@ typedef struct {
     int prompt_tokens;
     int completion_tokens;
     size_t total_rx_bytes;
+    size_t reasoning_bytes;
+    int over_limit;
+    int truncated;   /* stopped at the output token limit */
     int error_code;  /* HTTP-style code from an error event inside a 200 stream */
     long long last_status_ms;
 } Stream;
@@ -323,7 +330,11 @@ static void read_response_json(Stream *stream, const char *json) {
         const char *part;
         for (int i = 0; (part = json_item(parts, i)) != NULL; i++) {
             const char *thought = json_get(part, "thought");
-            if (thought && strncmp(thought, "true", 4) == 0) continue;
+            if (thought && strncmp(thought, "true", 4) == 0) {
+                const char *thinking = json_get(part, "text");
+                if (thinking) stream->reasoning_bytes += json_skip_value(thinking) - thinking;
+                continue;
+            }
             json_decode_append(&stream->reply, json_get(part, "text"));
         }
         reason = json_get(candidate, "finishReason");
@@ -334,6 +345,8 @@ static void read_response_json(Stream *stream, const char *json) {
         const char *choice = json_item(json_get(json, "choices"), 0);
         const char *message = json_get(choice, stream->streaming ? "delta" : "message");
         json_decode_append(&stream->reply, json_get(message, "content"));
+        const char *thinking = json_get(message, "reasoning");
+        if (thinking && *thinking == '"') stream->reasoning_bytes += json_skip_value(thinking) - thinking;
         reason = json_get(choice, "finish_reason");
         usage = json_get(json, "usage");
         prompt = json_get(usage, "prompt_tokens");
@@ -343,6 +356,9 @@ static void read_response_json(Stream *stream, const char *json) {
     if (reason && *reason == '"') {
         if (strncmp(reason, "\"error\"", 7) == 0) stream->failed = 1;
         else stream->finished = 1;
+        if (strncmp(reason, "\"length\"", 8) == 0 || strncmp(reason, "\"MAX_TOKENS\"", 12) == 0) {
+            stream->truncated = 1;
+        }
     }
     if (prompt) stream->prompt_tokens = json_int(prompt);
     if (completion) stream->completion_tokens = json_int(completion);
@@ -359,7 +375,27 @@ static void read_sse_line(Stream *stream) {
     stream->line.data[0] = '\0';
 }
 
+/* Running token total for this turn, including attempts that failed */
+static int g_total_prompt = 0, g_total_completion = 0;
+
+static void print_usage(int prompt, int completion) {
+    printf("[USAGE: p=%d, c=%d]\n", g_total_prompt + prompt, g_total_completion + completion);
+    fflush(stdout);
+}
+
+/* One short line the window puts in the turn divider */
+static void report_error(const char *reason) {
+    char line[160];
+    snprintf(line, sizeof(line), "%s", reason);
+    for (char *p = line; *p; p++) {
+        if ((unsigned char)*p < ' ') *p = ' ';
+    }
+    printf("[ERROR: %s]\n", line);
+    fflush(stdout);
+}
+
 static void print_progress(Stream *stream) {
+    print_usage(stream->prompt_tokens, stream->completion_tokens);
     char status[192];
     snprintf(status, sizeof(status), "%s %.1f KB%s%s",
              stream->streaming ? "Streaming..." : "Working (non-streaming)...",
@@ -381,6 +417,13 @@ static size_t write_cb(void *ptr, size_t size, size_t nmemb, void *userdata) {
             if (bytes[i] == '\n') read_sse_line(stream);
             else if (bytes[i] != '\r') buf_append(&stream->line, bytes + i, 1);
         }
+    }
+
+    /* Returning less than total makes curl abort the transfer at once */
+    size_t plain_limit = stream->streaming ? RAW_STREAM_LIMIT : SAFETY_LIMIT;
+    if (stream->reply.len + stream->reasoning_bytes > SAFETY_LIMIT || stream->total_rx_bytes > plain_limit) {
+        stream->over_limit = 1;
+        return 0;
     }
 
     if (now_ms() - stream->last_status_ms >= 150) print_progress(stream);
@@ -444,7 +487,6 @@ static CURLcode perform_request(const char *model, const char *api_key, const ch
     } else {
         snprintf(url, sizeof(url), "https://openrouter.ai/api/v1/chat/completions");
         snprintf(auth, sizeof(auth), "Authorization: Bearer %s", api_key);
-        /* No max_tokens: free models have differing limits */
         APPEND("{\"model\":");
         json_escape_append(&payload, model);
         APPEND(",\"messages\":[{\"role\":\"system\",\"content\":");
@@ -452,7 +494,10 @@ static CURLcode perform_request(const char *model, const char *api_key, const ch
         APPEND("},{\"role\":\"user\",\"content\":");
         json_escape_append(&payload, user_text);
         APPEND("}],\"stream\":");
-        APPEND(stream->streaming ? "true,\"stream_options\":{\"include_usage\":true}}" : "false}");
+        APPEND(stream->streaming ? "true,\"stream_options\":{\"include_usage\":true}" : "false");
+        char limits[96];
+        snprintf(limits, sizeof(limits), ",\"max_tokens\":4096,\"reasoning\":{\"enabled\":false}}");
+        APPEND(limits);
     }
 #undef APPEND
 
@@ -480,7 +525,7 @@ static CURLcode perform_request(const char *model, const char *api_key, const ch
 /* One model: stream, then plain. busy is set to 429 or 503 so the caller can switch models. */
 static char *call_one_model(const char *model, const char *api_key, const char *system_text,
                         const char *user_text, int max_tokens,
-                        int *prompt_tokens, int *completion_tokens, long *busy) {
+                        long *busy, int *truncated) {
     *busy = 0;
     for (int streaming = 1; streaming >= 0 && !g_cancel_requested; streaming--) {
         Stream stream = {0};
@@ -494,37 +539,46 @@ static char *call_one_model(const char *model, const char *api_key, const char *
         long http_status = 0;
         CURLcode result = perform_request(model, api_key, system_text, user_text, max_tokens,
                                           &stream, &http_status);
-        if (streaming && stream.line.len > 0) read_sse_line(&stream);
+        if (streaming && stream.line.len > 0 && !stream.over_limit) read_sse_line(&stream);
         if (!streaming && result == CURLE_OK) read_response_json(&stream, stream.raw.data);
 
         /* A cut-off stream is never used: applying half a reply could damage files */
-        int ok = result == CURLE_OK && http_status < 400 && !stream.failed &&
+        g_total_prompt += stream.prompt_tokens;
+        g_total_completion += stream.completion_tokens;
+        print_usage(0, 0);
+
+        int ok = !stream.over_limit && result == CURLE_OK && http_status < 400 && !stream.failed &&
                  stream.reply.len > 0 && (!streaming || stream.finished);
         if (!ok && !g_cancel_requested) {
             long code = http_status >= 400 ? http_status : stream.error_code;
-            if (code == 429 || code == 503) *busy = code;
+            if (!stream.over_limit && (code == 429 || code == 503 || code == 404)) *busy = code;
         }
         /* A plain retry cannot fix a bad key or a busy model */
-        int final = *busy || !streaming || http_status == 401 || http_status == 403;
+        /* never retry a runaway reply: that would spend the tokens twice */
+        int final = stream.over_limit || *busy || !streaming || http_status == 401 || http_status == 403;
 
         if (!ok && final && !*busy && !g_cancel_requested) {
+            char reason[160];
             Buffer message;
             buf_init(&message, 512);
-            if (json_decode_append(&message, json_get(json_get(stream.raw.data, "error"), "message"))) {
-                fprintf(stderr, "API error %ld from %s: %s\n", http_status, model, message.data);
+            if (stream.over_limit) {
+                snprintf(reason, sizeof(reason), "Response exceeded 256 KB safety limit");
+            } else if (json_decode_append(&message, json_get(json_get(stream.raw.data, "error"), "message"))) {
+                snprintf(reason, sizeof(reason), "HTTP %ld: %.80s",
+                         http_status >= 400 ? http_status : (long)stream.error_code, message.data);
             } else if (result != CURLE_OK) {
-                fprintf(stderr, "Network error from %s: %s\n", model, curl_easy_strerror(result));
+                snprintf(reason, sizeof(reason), "Network: %s", curl_easy_strerror(result));
             } else {
-                fprintf(stderr, "Unexpected response %ld from %s:\n%.2000s\n", http_status, model, stream.raw.data);
+                snprintf(reason, sizeof(reason), "HTTP %ld: no usable reply", http_status);
             }
+            report_error(reason);
             free(message.data);
         }
 
         free(stream.raw.data);
         free(stream.line.data);
         if (ok && !g_cancel_requested) {
-            if (prompt_tokens) *prompt_tokens = stream.prompt_tokens;
-            if (completion_tokens) *completion_tokens = stream.completion_tokens;
+            if (truncated) *truncated = stream.truncated;
             return stream.reply.data;
         }
         free(stream.reply.data);
@@ -533,55 +587,61 @@ static char *call_one_model(const char *model, const char *api_key, const char *
     return NULL;
 }
 
-static const char *FAILOVER_MODELS[] = {
-    "gemini-3.5-flash-lite",
-    "nvidia/nemotron-3-ultra-550b-a55b:free",
-    "google/gemma-4-31b-it:free",
-    "z-ai/glm-5.3:free",
-    "openrouter/free"
-};
-#define FAILOVER_COUNT ((int)(sizeof(FAILOVER_MODELS) / sizeof(FAILOVER_MODELS[0])))
+/* Gemini, Auto-Free, then the free models the window discovered at startup */
+static int failover_list(char list[][128]) {
+    int count = 0;
+    snprintf(list[count++], 128, "%s", DEFAULT_MODEL);
+    snprintf(list[count++], 128, "openrouter/free");
+    const char *found = getenv("COWORKER_FREE_MODELS");
+    while (found && *found && count < MAX_MODELS) {
+        size_t length = strcspn(found, "\n");
+        if (length > 0 && length < 128) snprintf(list[count++], 128, "%.*s", (int)length, found);
+        found += length + (found[length] == '\n');
+    }
+    return count;
+}
 
-/* Try the chosen model, then each other model with a key, moving on only for 429 or 503.
-   used_model receives the model that answered. */
+/* Try the chosen model, then walk the list while models are busy (429, 503) or gone (404) */
 static char *call_model(const char *model, const char *system_text, const char *user_text,
-                        int max_tokens, int *prompt_tokens, int *completion_tokens,
-                        const char **used_model) {
-    static int busy_models = 0; /* remembered between the scout and main requests */
+                        int max_tokens, const char **used_model, int *truncated) {
+    static char list[MAX_MODELS][128];
+    static char skip[MAX_MODELS]; /* remembered between the scout and main requests */
+    static char answered[128];
+    int count = failover_list(list);
 
-    int start = -1;
-    for (int i = 0; i < FAILOVER_COUNT; i++) {
-        if (strcmp(model, FAILOVER_MODELS[i]) == 0) start = i;
+    int start = 0;
+    for (int i = 0; i < count; i++) {
+        if (strcmp(model, list[i]) == 0) start = i;
     }
 
     long busy = 0;
-    /* step 0 is the chosen model; the rest continue round the list from it */
-    for (int step = 0; step <= FAILOVER_COUNT && !g_cancel_requested; step++) {
-        int index = step == 0 ? start : (start + step) % FAILOVER_COUNT;
-        if (step > 0 && index == start) continue;
-        const char *candidate = step == 0 ? model : FAILOVER_MODELS[index];
-        if (index >= 0 && (busy_models & (1 << index))) continue;
+    for (int step = 0; step < count && !g_cancel_requested; step++) {
+        int index = (start + step) % count;
+        const char *candidate = step == 0 ? model : list[index];
+        if (skip[index]) continue;
 
         char api_key[512];
         if (!load_key(provider_for_model(candidate), api_key, sizeof(api_key))) continue;
 
         g_via_model = step == 0 ? NULL : candidate;
-        char *reply = call_one_model(candidate, api_key, system_text, user_text, max_tokens,
-                                     prompt_tokens, completion_tokens, &busy);
+        char *reply = call_one_model(candidate, api_key, system_text, user_text, max_tokens, &busy, truncated);
         if (reply) {
-            if (used_model) *used_model = candidate;
+            snprintf(answered, sizeof(answered), "%s", candidate);
+            if (used_model) *used_model = answered;
             return reply;
         }
-        if (!busy) return NULL; /* any other failure was already printed */
+        if (!busy) return NULL; /* any other failure was already reported */
 
-        if (index >= 0) busy_models |= 1 << index;
+        skip[index] = 1;
         char status[192];
-        snprintf(status, sizeof(status), "%s is busy (%ld), switching model...", candidate, busy);
+        snprintf(status, sizeof(status), "%s unavailable (%ld), switching model...", candidate, busy);
         print_status(status);
     }
 
     if (!g_cancel_requested) {
-        fprintf(stderr, "Every model with a saved key is busy (429/503). Try again shortly.\n");
+        char reason[96];
+        snprintf(reason, sizeof(reason), "HTTP %ld (no model available)", busy ? busy : 429L);
+        report_error(reason);
     }
     return NULL;
 }
@@ -1065,15 +1125,16 @@ static UiSize text_size(void *label, double max_width) {
 #define HEIGHT 600.0
 #define INPUT_TEXT_WIDTH 230.0
 
-static const struct { const char *title, *model; } MENU[] = {
-    {"\u2014 Google Gemini Key \u2014", NULL},
-    {"Gemini 3.5 Flash-Lite", "gemini-3.5-flash-lite"},
-    {"\u2014 OpenRouter Key \u2014", NULL},
-    {"GLM 5.3 (Free)", "z-ai/glm-5.3:free"},
-    {"Nemotron 3 Ultra 550B (Free)", "nvidia/nemotron-3-ultra-550b-a55b:free"},
-    {"Gemma 4 31B (Free)", "google/gemma-4-31b-it:free"},
-    {"OpenRouter Auto-Free", "openrouter/free"}
-};
+typedef struct { char id[128]; char name[160]; } FreeModel;
+typedef struct { int count; FreeModel models[MAX_MODELS]; } ModelList;
+
+static const char *g_menu[MAX_MODELS + 8]; /* model id per dropdown row; NULL for a header */
+static FreeModel g_free[MAX_MODELS];
+static int g_free_count = 0;
+static int g_turn = 0;
+static long g_session_tokens = 0;
+static int g_turn_prompt = 0, g_turn_completion = 0;
+static char g_error[160];
 
 static void *g_app, *g_controller, *g_list, *g_scroll, *g_spinner, *g_status;
 static void *g_input, *g_input_box, *g_input_scroll, *g_measure, *g_popup, *g_send, *g_keys;
@@ -1084,11 +1145,11 @@ static long g_run_number = 0;
 static pid_t g_child = 0;
 static long long g_started_ms;
 static Buffer g_output;
-static char g_used_model[128], g_tokens[96];
+static char g_used_model[128];
 
 static const char *selected_model(void) {
     long index = MSG(long)(g_popup, SEL_("indexOfSelectedItem"));
-    return index >= 0 && MENU[index].model ? MENU[index].model : DEFAULT_MODEL;
+    return index >= 0 && g_menu[index] ? g_menu[index] : DEFAULT_MODEL;
 }
 
 static void scroll_to_end(void) {
@@ -1125,8 +1186,150 @@ static void add_message(const char *text, int kind) {
     scroll_to_end();
 }
 
+static int add_menu_item(int row, const char *title, const char *model) {
+    set_object(g_popup, "addItemWithTitle:", string(title));
+    if (!model) set_bool(MSG(void *, long)(g_popup, SEL_("itemAtIndex:"), row), "setEnabled:", 0);
+    g_menu[row] = model;
+    return row + 1;
+}
+
+static void build_menu(const char *wanted) {
+    char keep[128];
+    snprintf(keep, sizeof(keep), "%s", wanted);
+    get(g_popup, "removeAllItems");
+    int row = 0;
+    row = add_menu_item(row, "\u2014 Google Gemini Key \u2014", NULL);
+    row = add_menu_item(row, "Gemini 3.5 Flash-Lite", DEFAULT_MODEL);
+    row = add_menu_item(row, "\u2014 OpenRouter Key \u2014", NULL);
+    row = add_menu_item(row, "OpenRouter Auto-Free", "openrouter/free");
+    for (int i = 0; i < g_free_count; i++) {
+        /* the popup drops repeated titles, which would shift every later row */
+        char title[320];
+        int repeated = 0;
+        for (int j = 0; j < i; j++) repeated |= strcmp(g_free[i].name, g_free[j].name) == 0;
+        snprintf(title, sizeof(title), repeated ? "%s [%s]" : "%s", g_free[i].name, g_free[i].id);
+        row = add_menu_item(row, title, g_free[i].id);
+    }
+    int selected = 1;
+    for (int i = 0; i < row; i++) {
+        if (g_menu[i] && strcmp(g_menu[i], keep) == 0) selected = i;
+    }
+    set_long(g_popup, "selectItemAtIndex:", selected);
+}
+
+/* Coding and instruct families first, then alphabetical */
+static int model_rank(const char *id) {
+    static const char *FAMILIES[] = {"glm", "qwen", "deepseek", "gemma", "llama", "coder", "instruct"};
+    for (int i = 0; i < 7; i++) {
+        if (strstr(id, FAMILIES[i])) return i;
+    }
+    return 7;
+}
+
+static int compare_models(const void *a, const void *b) {
+    const FreeModel *left = a, *right = b;
+    int difference = model_rank(left->id) - model_rank(right->id);
+    return difference ? difference : strcmp(left->id, right->id);
+}
+
+static void parse_models(const char *json, ModelList *list) {
+    const char *item = json_get(json, "data");
+    if (!item || *item != '[') return;
+    item = json_space(item + 1);
+    while (*item == '{' && list->count < MAX_MODELS) {
+        Buffer id, name;
+        buf_init(&id, 128);
+        buf_init(&name, 128);
+        json_decode_append(&id, json_get(item, "id"));
+        json_decode_append(&name, json_get(item, "name"));
+        if (id.len > 5 && id.len < 128 && strcmp(id.data + id.len - 5, ":free") == 0) {
+            FreeModel *model = &list->models[list->count++];
+            snprintf(model->id, sizeof(model->id), "%s", id.data);
+            snprintf(model->name, sizeof(model->name), "%s", name.len ? name.data : id.data);
+        }
+        free(id.data);
+        free(name.data);
+        item = json_space(json_skip_value(item));
+        if (*item == ',') item = json_space(item + 1);
+    }
+    qsort(list->models, list->count, sizeof(FreeModel), compare_models);
+}
+
+static void set_status(const char *text);
+
+/* Runs on the main queue with the discovered models */
+static void show_models(void *context) {
+    ModelList *list = context;
+    if (list->count == 0) {
+        if (!g_is_running) set_status("Could not load the free model list; using Auto-Free.");
+    } else {
+        g_free_count = list->count;
+        memcpy(g_free, list->models, list->count * sizeof(FreeModel));
+        build_menu(selected_model());
+        /* request processes read this to know what they can fail over to */
+        Buffer ids;
+        buf_init(&ids, 4096);
+        for (int i = 0; i < g_free_count; i++) {
+            buf_append(&ids, g_free[i].id, strlen(g_free[i].id));
+            buf_append(&ids, "\n", 1);
+        }
+        setenv("COWORKER_FREE_MODELS", ids.data, 1);
+        free(ids.data);
+    }
+    free(list);
+}
+
+static size_t collect_cb(void *bytes, size_t size, size_t count, void *context) {
+    Buffer *body = context;
+    if (body->len + size * count > 8 * 1048576) return 0;
+    buf_append(body, bytes, size * count);
+    return size * count;
+}
+
+static void *fetch_models(void *unused) {
+    Buffer body;
+    buf_init(&body, 65536);
+    ModelList *list = calloc(1, sizeof(ModelList));
+    CURL *curl = curl_easy_init();
+    curl_easy_setopt(curl, CURLOPT_URL, "https://openrouter.ai/api/v1/models");
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 10L);
+    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, collect_cb);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &body);
+    if (curl_easy_perform(curl) == CURLE_OK) parse_models(body.data, list);
+    curl_easy_cleanup(curl);
+    free(body.data);
+    dispatch_async_f(dispatch_get_main_queue(), list, show_models);
+    return NULL;
+}
+
 static void set_status(const char *text) {
     set_object(g_status, "setStringValue:", string(text));
+}
+
+/* A quiet centred line closing each turn. tint: a system colour name */
+static void add_divider(const char *text, const char *tint) {
+    void *label = make_label(text, 10);
+    set_bool(label, "setSelectable:", 1);
+    set_object(label, "setTextColor:", MSG(void *, double)(color(tint), SEL_("colorWithAlphaComponent:"), 0.8));
+    UiSize size = text_size(label, WIDTH - 32);
+    set_frame(label, (WIDTH - size.w) / 2, g_message_top, size.w, size.h);
+    set_object(g_list, "addSubview:", label);
+    g_message_top += size.h + 14;
+    scroll_to_end();
+}
+
+/* 1420 becomes "1,420" */
+static const char *grouped(long number, char *out, size_t size) {
+    char digits[32];
+    int length = snprintf(digits, sizeof(digits), "%ld", number);
+    size_t used = 0;
+    for (int i = 0; i < length && used + 2 < size; i++) {
+        if (i > 0 && (length - i) % 3 == 0) out[used++] = ',';
+        out[used++] = digits[i];
+    }
+    out[used] = '\0';
+    return out;
 }
 
 /* Grow the input up to four lines and give the rest of the window to the messages */
@@ -1211,15 +1414,14 @@ static void handle_line(void *context) {
         if (length > 8) line[length - 1] = '\0';
         char note[800];
         int is_spec = line[2] == 'P';
-        snprintf(note, sizeof(note), "%s%s", is_spec ? "<SPEC> " : "Scout Round 1: ", line + (is_spec ? 7 : 8));
+        snprintf(note, sizeof(note), "%s%s", is_spec ? "" : "Scout Round 1: ", line + (is_spec ? 7 : 8));
         if (!is_spec || line[7]) add_message(note, 2);
     } else if (strncmp(line, "[MODEL: ", 8) == 0) {
         snprintf(g_used_model, sizeof(g_used_model), "%.*s", (int)strcspn(line + 8, "]"), line + 8);
-    } else if (strncmp(line, "[TOKENS: ", 9) == 0) {
-        int in = 0, out = 0;
-        if (sscanf(line, "[TOKENS: p=%d, c=%d", &in, &out) == 2) {
-            snprintf(g_tokens, sizeof(g_tokens), " \u00b7 %d in / %d out tokens", in, out);
-        }
+    } else if (strncmp(line, "[USAGE: ", 8) == 0) {
+        sscanf(line, "[USAGE: p=%d, c=%d", &g_turn_prompt, &g_turn_completion);
+    } else if (strncmp(line, "[ERROR: ", 8) == 0 && length > 9) {
+        snprintf(g_error, sizeof(g_error), "%.*s", (int)(length - 9), line + 8);
     } else if (length > 0 && strcmp(line, "[DONE]") != 0 && g_output.len < 4000) {
         buf_append(&g_output, line, length);
         buf_append(&g_output, "\n", 1);
@@ -1227,18 +1429,40 @@ static void handle_line(void *context) {
     free(line);
 }
 
-/* Return the window to its ready state and report how the turn ended */
+/* Return the window to its ready state and close the turn with a divider */
 static void conclude_turn(int code, int stopped) {
-    int failed = code != 0 || strstr(g_output.data, "[PATCH ERROR]") || strstr(g_output.data, "[NO ACTIONS PARSED]");
+    const char *problem = NULL;
+    if (stopped) problem = "Cancelled";
+    else if (code != 0) problem = g_error[0] ? g_error : "Request process failed";
+    else if (strstr(g_output.data, "[PATCH ERROR]")) problem = "Patch did not apply";
+    else if (strstr(g_output.data, "[NO ACTIONS PARSED]")) problem = "No file actions in reply";
+    else if (strstr(g_output.data, "[TRUNCATED]")) problem = "Cut off at 8,192 tokens";
     set_running(0);
-    add_message(stopped ? "Stopped." : g_output.len ? g_output.data : "Finished with no output.", 0);
-    char status[400];
-    snprintf(status, sizeof(status), "%s in %llds \u00b7 %s%s",
-             stopped ? "\u23f9 Stopped" : failed ? "\u26a0\ufe0f Problems" : "\u2705 Done",
-             (now_ms() - g_started_ms) / 1000, g_used_model, g_tokens);
-    set_status(status);
+    /* a failed request gets only the divider; a finished one also shows what it did */
+    if (!stopped && code == 0 && g_output.len) add_message(g_output.data, 0);
+
+    char in[32], out[32], total[32], session[32], text[512];
+    long turn_total = (long)g_turn_prompt + g_turn_completion;
+    g_session_tokens += turn_total;
+    grouped(g_turn_prompt, in, sizeof(in));
+    grouped(g_turn_completion, out, sizeof(out));
+    grouped(turn_total, total, sizeof(total));
+    const char *slash = strchr(g_used_model, '/');
+    if (problem) {
+        snprintf(text, sizeof(text), "\u2500\u2500 Turn %d \u2022 %s%s (%s in \u2022 %s out) \u2500\u2500",
+                 g_turn, stopped ? "" : "Failed: ", problem, in, out);
+    } else {
+        snprintf(text, sizeof(text), "\u2500\u2500 Turn %d \u2022 %s \u2022 %s in \u2022 %s out (%s total) \u2500\u2500",
+                 g_turn, slash ? slash + 1 : g_used_model, in, out, total);
+    }
+    add_divider(text, !problem ? "secondaryLabelColor" : stopped ? "systemOrangeColor" : "systemRedColor");
+
+    snprintf(text, sizeof(text), "%s in %llds \u00b7 Session: %s tokens",
+             stopped ? "\u23f9 Stopped" : problem ? "\u26a0\ufe0f Problems" : "\u2705 Done",
+             (now_ms() - g_started_ms) / 1000, grouped(g_session_tokens, session, sizeof(session)));
+    set_status(text);
     if (!stopped) {
-        void *sound = MSG(void *, void *)(CLS("NSSound"), SEL_("soundNamed:"), string(failed ? "Basso" : "Glass"));
+        void *sound = MSG(void *, void *)(CLS("NSSound"), SEL_("soundNamed:"), string(problem ? "Basso" : "Glass"));
         get(sound, "play");
     }
 }
@@ -1335,14 +1559,16 @@ static void send_or_stop(void) {
         layout_input();
         g_output.len = 0;
         g_output.data[0] = '\0';
-        g_tokens[0] = '\0';
+        g_turn++;
+        g_turn_prompt = g_turn_completion = 0;
+        g_error[0] = '\0';
         snprintf(g_used_model, sizeof(g_used_model), "%s", model);
         g_started_ms = now_ms();
         set_running(1);
         set_status("Starting...");
         if (!start_request(model, text)) {
-            set_running(0);
-            set_status("Could not start the request.");
+            snprintf(g_error, sizeof(g_error), "Could not start the request");
+            conclude_turn(1, 0);
         }
     }
     free(text);
@@ -1350,6 +1576,19 @@ static void send_or_stop(void) {
 
 static void on_send(void *self, void *command, void *sender) { send_or_stop(); }
 static void on_keys(void *self, void *command, void *sender) { prompt_for_key(); }
+static char g_folder_path[1024];
+static double g_link_width = 0;
+/* AppKit calls this to ask which cursor the folder link wants */
+static void on_link_cursor(void *self, void *command) {
+    MSG(void, UiRect, void *)(self, SEL_("addCursorRect:cursor:"), (UiRect){0, 0, g_link_width, 18},
+                              get(CLS("NSCursor"), "pointingHandCursor"));
+}
+static void on_open_folder(void *self, void *command, void *sender) {
+    /* no shell involved, so spaces and quotes in the path need no escaping */
+    void *workspace = get(CLS("NSWorkspace"), "sharedWorkspace");
+    MSG(signed char, void *, void *)(workspace, SEL_("selectFile:inFileViewerRootedAtPath:"),
+                                     NULL, string(g_folder_path));
+}
 static void on_model(void *self, void *command, void *sender) { update_key_dot(); }
 static void on_text(void *self, void *command, void *note) { layout_input(); }
 static void on_close(void *self, void *command, void *note) {
@@ -1390,12 +1629,20 @@ static int run_native_window(const char *exe_path, const char *folder) {
     g_app = get(CLS("NSApplication"), "sharedApplication");
     set_long(g_app, "setActivationPolicy:", 1);
 
+    /* AppKit reads this delay (in milliseconds) before showing a tooltip */
+    MSG(void, long, void *)(get(CLS("NSUserDefaults"), "standardUserDefaults"),
+                            SEL_("setInteger:forKey:"), 1, string("NSInitialToolTipDelay"));
+
     void *flipped = new_class(CLS("NSView"), "FlippedView", 0);
     add_method(flipped, SEL_("isFlipped"), (void (*)(void))on_flipped, "c@:");
     register_class(flipped);
+    void *link = new_class(CLS("NSButton"), "LinkButton", 0);
+    add_method(link, SEL_("resetCursorRects"), (void (*)(void))on_link_cursor, "v@:");
+    register_class(link);
     void *type = new_class(CLS("NSObject"), "ChatController", 0);
     add_method(type, SEL_("send:"), (void (*)(void))on_send, "v@:@");
     add_method(type, SEL_("showKeys:"), (void (*)(void))on_keys, "v@:@");
+    add_method(type, SEL_("openFolder:"), (void (*)(void))on_open_folder, "v@:@");
     add_method(type, SEL_("modelChanged:"), (void (*)(void))on_model, "v@:@");
     add_method(type, SEL_("textDidChange:"), (void (*)(void))on_text, "v@:@");
     add_method(type, SEL_("windowWillClose:"), (void (*)(void))on_close, "v@:@");
@@ -1419,16 +1666,38 @@ static int run_native_window(const char *exe_path, const char *folder) {
 
     void *window = MSG(void *, UiRect, unsigned long, unsigned long, signed char)(get(CLS("NSWindow"), "alloc"),
         SEL_("initWithContentRect:styleMask:backing:defer:"), (UiRect){0, 0, WIDTH, HEIGHT}, 7, 2, 0);
-    set_object(window, "setTitle:", string("Coworker AI 2.0"));
+    set_object(window, "setTitle:", string("Coworker AI 3.0"));
     set_object(window, "setDelegate:", g_controller);
     get(window, "center");
     void *content = get(window, "contentView");
 
-    char heading[600];
-    snprintf(heading, sizeof(heading), "Working in %s", folder);
-    void *header = make_label(heading, 12);
+    void *header = make_label("Working in ", 12);
     set_object(header, "setTextColor:", color("secondaryLabelColor"));
-    set_frame(header, 16, HEIGHT - 28, WIDTH - 116, 18);
+    double label_width = text_size(header, WIDTH).w;
+    set_frame(header, 16, HEIGHT - 28, label_width, 18);
+
+    if (!getcwd(g_folder_path, sizeof(g_folder_path))) g_folder_path[0] = '\0';
+    /* The blue word is a label like the one before it, so both share a baseline.
+       Each label pads its text by 2pt per side, so overlap them by 4pt. */
+    void *folder_label = make_label(folder, 12);
+    set_object(folder_label, "setTextColor:", color("systemBlueColor"));
+    set_long(get(folder_label, "cell"), "setLineBreakMode:", 5); /* shorten long names in the middle */
+    set_bool(folder_label, "setUsesSingleLineMode:", 1);
+    set_bool(folder_label, "setSelectable:", 0); /* selectable text shows the text cursor */
+    double folder_x = 16 + label_width - 4;
+    double folder_width = text_size(folder_label, WIDTH).w;
+    double room = WIDTH - 98 - folder_x;
+    if (folder_width > room) folder_width = room;
+    set_frame(folder_label, folder_x, HEIGHT - 28, folder_width, 18);
+
+    /* an invisible button on top takes the click and shows the tooltip */
+    g_link_width = folder_width;
+    void *folder_button = make_view("LinkButton", folder_x, HEIGHT - 28, folder_width, 18);
+    set_object(folder_button, "setTitle:", string(""));
+    set_object(folder_button, "setTarget:", g_controller);
+    set_object(folder_button, "setAction:", SEL_("openFolder:"));
+    set_bool(folder_button, "setTransparent:", 1);
+    set_object(folder_button, "setToolTip:", string(g_folder_path));
 
     g_scroll = make_view("NSScrollView", 0, 0, WIDTH, 100);
     set_bool(g_scroll, "setHasVerticalScroller:", 1);
@@ -1466,22 +1735,22 @@ static int run_native_window(const char *exe_path, const char *folder) {
     g_popup = MSG(void *, UiRect, signed char)(get(CLS("NSPopUpButton"), "alloc"), SEL_("initWithFrame:pullsDown:"),
                                              (UiRect){WIDTH - 296, 15, 210, 26}, 0);
     set_bool(get(g_popup, "menu"), "setAutoenablesItems:", 0);
-    for (int i = 0; i < (int)(sizeof(MENU) / sizeof(MENU[0])); i++) {
-        set_object(g_popup, "addItemWithTitle:", string(MENU[i].title));
-        if (!MENU[i].model) set_bool(MSG(void *, long)(g_popup, SEL_("itemAtIndex:"), i), "setEnabled:", 0);
-    }
-    set_long(g_popup, "selectItemAtIndex:", 1);
+    build_menu(DEFAULT_MODEL);
     set_object(g_popup, "setTarget:", g_controller);
     set_object(g_popup, "setAction:", SEL_("modelChanged:"));
     g_send = make_button("Send", g_controller, "send:", WIDTH - 82, 12, 72, 32);
     g_keys = make_button("Keys", g_controller, "showKeys:", WIDTH - 90, HEIGHT - 32, 78, 24);
 
-    void *views[] = {header, g_scroll, g_spinner, g_status, g_input_box, g_popup, g_send, g_keys};
-    for (int i = 0; i < 8; i++) set_object(content, "addSubview:", views[i]);
+    void *views[] = {header, folder_label, folder_button, g_scroll, g_spinner, g_status, g_input_box, g_popup, g_send, g_keys};
+    for (int i = 0; i < 10; i++) set_object(content, "addSubview:", views[i]);
 
     update_key_dot();
     layout_input();
     set_object(window, "makeKeyAndOrderFront:", NULL);
+    /* discovery runs beside the window so it opens at once */
+    curl_global_init(CURL_GLOBAL_DEFAULT);
+    pthread_t discovery;
+    if (pthread_create(&discovery, NULL, fetch_models, NULL) == 0) pthread_detach(discovery);
     set_object(window, "makeFirstResponder:", g_input);
     set_bool(g_app, "activateIgnoringOtherApps:", 1);
     get(g_app, "run");
@@ -1639,8 +1908,7 @@ int main(int argc, char **argv) {
     Provider provider = provider_for_model(model);
     char api_key[512];
     if (!load_key(provider, api_key, sizeof(api_key))) {
-        fprintf(stderr, "Error: no API key for %s. Use the Keys button.\n",
-                provider == PROVIDER_GEMINI ? "Gemini" : "OpenRouter");
+        report_error(provider == PROVIDER_GEMINI ? "No Gemini API key" : "No OpenRouter API key");
         return 1;
     }
 
@@ -1678,7 +1946,7 @@ int main(int argc, char **argv) {
         buf_append(&scout_user, instruction_buf, strlen(instruction_buf));
 
         const char *scout_model = provider == PROVIDER_GEMINI ? SCOUT_GEMINI_MODEL : model;
-        char *scout_raw = call_model(scout_model, scout_sys, scout_user.data, 2048, NULL, NULL, NULL);
+        char *scout_raw = call_model(scout_model, scout_sys, scout_user.data, 2048, NULL, NULL);
             if (scout_raw) {
                 /* Keep the spec on one line, and search only the text after it for file names */
                 const char *file_list = scout_raw;
@@ -1758,22 +2026,18 @@ int main(int argc, char **argv) {
     }
     if (g_cancel_requested) return 130;
 
-    int p_tokens = 0, c_tokens = 0;
+    int truncated = 0;
     const char *used_model = model;
-    char *reply = call_model(model, sys_prompt, user_msg.data, 65536, &p_tokens, &c_tokens, &used_model);
+    char *reply = call_model(model, sys_prompt, user_msg.data, MAX_OUTPUT_TOKENS, &used_model, &truncated);
     /* Last chance to stop: nothing has been written to disk yet */
     if (g_cancel_requested) return 130;
     if (!reply) return 1;
     printf("[MODEL: %s]\n", used_model);
 
-    if (p_tokens > 0 || c_tokens > 0) {
-        printf("[TOKENS: p=%d, c=%d, t=%d]\n", p_tokens, c_tokens, p_tokens + c_tokens);
-        fflush(stdout);
-    }
-
     if (apply_actions(reply) == 0) {
         printf("[NO ACTIONS PARSED] Raw model reply:\n%s\n", reply);
     }
+    if (truncated) printf("[TRUNCATED] Incomplete edits were skipped.\n");
     printf("\n[DONE]\n");
     fflush(stdout);
 
