@@ -12,6 +12,7 @@
 #include <spawn.h>
 #include <dispatch/dispatch.h>
 #include <sys/time.h>
+#include <time.h>
 #include <mach-o/dyld.h>
 #include <curl/curl.h>
 
@@ -785,7 +786,7 @@ static int is_code_file(const char *name) {
     const char *allowed[] = {
         ".c", ".h", ".m", ".swift", ".js", ".ts", ".jsx", ".tsx",
         ".html", ".css", ".json", ".md", ".py", ".rs", ".sh", ".zsh",
-        ".yml", ".yaml", ".toml", ".txt", ".sql", ".xml", NULL
+        ".yml", ".yaml", ".toml", ".txt", ".sql", ".xml", ".mp4", ".webm", NULL
     };
     for (int i = 0; allowed[i]; i++) {
         if (strcasecmp(ext, allowed[i]) == 0) return 1;
@@ -1413,6 +1414,10 @@ static void *g_app, *g_controller, *g_list, *g_scroll, *g_spinner, *g_status;
 static void *g_input, *g_input_box, *g_input_scroll, *g_measure, *g_popup, *g_send, *g_keys, *g_reset;
 static char g_snapshot[128]; /* empty when there is no usable snapshot */
 static char g_snapshot_problem[128];
+static unsigned long long g_before_turn;
+static void discard_from(int index);
+static unsigned long long folder_fingerprint(void);
+static void snapshot_turn(int turn, const char *prompt);
 static const char *g_exe_path;
 static double g_message_top = 12, g_list_height = 400;
 static int g_is_running = 0;
@@ -2226,6 +2231,8 @@ static void set_running(int running) {
 
 typedef struct { long run; int code; char *line; } Event;
 
+static char *g_spec = NULL; /* this turn's spec, used to label its snapshot */
+
 /* Runs on the main queue for each line the request process prints */
 static void handle_line(void *context) {
     Event event = *(Event *)context;
@@ -2258,6 +2265,10 @@ static void handle_line(void *context) {
         size_t clen = strlen(content);
         while (clen > 0 && (content[clen - 1] == ']' || content[clen - 1] == '\r' || content[clen - 1] == '\n' || content[clen - 1] == ' ')) {
             content[--clen] = '\0';
+        }
+        if (is_spec) {
+            free(g_spec);
+            g_spec = strdup(content);
         }
         snprintf(note, sizeof(note), "%s%s", is_spec ? "" : "Scout Round 1: ", content);
         if (!is_spec || content[0] != '\0') add_message(note, 2);
@@ -2334,6 +2345,7 @@ static void conclude_turn(int code, int stopped) {
     else if (strstr(g_output.data, "[TRUNCATED]")) problem = "Cut off at the output limit";
     set_running(0);
     remember_turn(code, stopped);
+    snapshot_turn(g_turn, g_last_message ? g_last_message : "");
     /* a failed request gets only the divider; a finished one also shows what it did */
     if (!stopped && code == 0) {
         if (g_prose.len) add_message(g_prose.data, 3);
@@ -2481,6 +2493,8 @@ static void send_or_stop(void) {
         g_output.len = 0;
         g_output.data[0] = '\0';
         g_turn++;
+        free(g_spec);
+        g_spec = NULL;
         g_turn_prompt = g_turn_completion = 0;
         g_error[0] = '\0';
         g_prose.len = 0;
@@ -2490,6 +2504,7 @@ static void send_or_stop(void) {
         g_started_ms = now_ms();
         set_running(1);
         set_status("Starting...");
+        g_before_turn = folder_fingerprint();
         if (!start_request(model, text)) {
             snprintf(g_error, sizeof(g_error), "Could not start the request");
             conclude_turn(1, 0);
@@ -2716,40 +2731,226 @@ static void run_reset(Reset *reset) {
     if (!walk(g_snapshot, "", restore_entry, reset)) reset->failed++;
 }
 
-static void on_reset(void *self, void *command, void *sender) {
-    if (g_is_running || !g_snapshot[0]) return;
+/* ---- Snapshot list: index 0 is the folder as the window found it ---- */
+
+#define MAX_SNAPSHOTS 100
+
+typedef struct { char directory[128]; char *label; } Snapshot; /* label holds the whole prompt */
+static Snapshot g_snapshots[MAX_SNAPSHOTS];
+static int g_snapshot_count = 0;
+
+/* Copies the folder and adds it to the list */
+static int add_snapshot(const char *title) {
+    g_snapshot_files = 0;
+    g_snapshot_bytes = 0;
+    g_snapshot_problem[0] = '\0';
+    take_snapshot();
+    if (!g_snapshot[0]) return 0;
+    if (g_snapshot_count == MAX_SNAPSHOTS) {
+        /* the opening state is always kept, so the next oldest goes */
+        char newest[128];
+        snprintf(newest, sizeof(newest), "%s", g_snapshot);
+        snprintf(g_snapshot, sizeof(g_snapshot), "%s", g_snapshots[1].directory);
+        discard_snapshot();
+        free(g_snapshots[1].label);
+        memmove(g_snapshots + 1, g_snapshots + 2, (MAX_SNAPSHOTS - 2) * sizeof(Snapshot));
+        g_snapshot_count--;
+        snprintf(g_snapshot, sizeof(g_snapshot), "%s", newest);
+    }
+    Snapshot *entry = &g_snapshots[g_snapshot_count++];
+    snprintf(entry->directory, sizeof(entry->directory), "%s", g_snapshot);
+    char clock[16];
+    time_t now = time(NULL);
+    strftime(clock, sizeof(clock), "%H:%M", localtime(&now));
+    size_t size = strlen(clock) + strlen(title) + 3;
+    entry->label = malloc(size);
+    snprintf(entry->label, size, "%s  %s", clock, title);
+    return 1;
+}
+
+static void discard_from(int index) {
+    while (g_snapshot_count > index) {
+        snprintf(g_snapshot, sizeof(g_snapshot), "%s", g_snapshots[--g_snapshot_count].directory);
+        discard_snapshot();
+        free(g_snapshots[g_snapshot_count].label);
+    }
+}
+
+static int mix_entry(const char *relative, const struct stat *st, void *context) {
+    unsigned long long *total = context, hash = 1469598103934665603ULL;
+    for (const char *p = relative; *p; p++) hash = (hash ^ (unsigned char)*p) * 1099511628211ULL;
+    hash = (hash ^ st->st_mode) * 1099511628211ULL;
+    if (S_ISREG(st->st_mode)) {
+        hash = (hash ^ (unsigned long long)st->st_size) * 1099511628211ULL;
+        hash = (hash ^ (unsigned long long)st->st_mtime) * 1099511628211ULL;
+        hash = (hash ^ (unsigned long long)st->st_ino) * 1099511628211ULL;
+    }
+    *total += hash; /* a sum, so the order files are listed in does not matter */
+    return 1;
+}
+
+/* Changes whenever a file or folder is added, removed or written */
+static unsigned long long folder_fingerprint(void) {
+    unsigned long long total = 0;
+    if (g_snapshot_count) walk(".", "", mix_entry, &total);
+    return total;
+}
+
+/* Called as a turn ends */
+static void snapshot_turn(int turn, const char *prompt) {
+    if (!g_snapshot_count || folder_fingerprint() == g_before_turn) return;
+    /* the spec if there is one, otherwise the prompt without its attachment lines */
+    const char *summary = g_spec && *g_spec ? g_spec : prompt;
+    const char *clip = strstr(summary, "\n\U0001F4CE ");
+    int length = (int)(clip ? (size_t)(clip - summary) : strlen(summary));
+    size_t size = length + 32;
+    char *title = malloc(size);
+    snprintf(title, size, "#%d: %.*s", turn, length, summary);
+    if (!add_snapshot(title)) add_message("Snapshot skipped: the folder is now too large or unreadable.", 2);
+    free(title);
+}
+
+/* Confirms, restores, then forgets everything newer */
+static void return_to_snapshot(int index) {
+    /* one short line of the label, never splitting a character */
+    char name[100];
+    const char *label = g_snapshots[index].label;
+    size_t whole = strcspn(label, "\n"), length = whole < 80 ? whole : 80;
+    while (length && ((unsigned char)label[length] & 0xC0) == 0x80) length--;
+    snprintf(name, sizeof(name), "%.*s%s", (int)length, label, label[length] ? "\u2026" : "");
+    snprintf(g_snapshot, sizeof(g_snapshot), "%s", g_snapshots[index].directory);
     Reset reset = {0};
     run_reset(&reset);
-    if (!reset.changed && !reset.failed) {
-        set_status("Nothing to reset");
-        return;
-    }
     const char *home = getenv("HOME");
     snprintf(reset.backup, sizeof(reset.backup), "%s/.coworker_reset_backups/%lld", home ? home : "/tmp", now_ms());
 
-    char message[1600];
+    char message[1800];
     snprintf(message, sizeof(message),
-             "%d file%s will be restored or removed, including any changes you made yourself. "
-             "The current versions are saved first in %s", reset.changed, reset.changed == 1 ? "" : "s", reset.backup);
+             "%s\n\n%d file%s will be restored or removed, including any changes you made yourself, "
+             "and %d newer snapshot%s will be deleted. Changed files are saved first in %s",
+             name, reset.changed, reset.changed == 1 ? "" : "s",
+             g_snapshot_count - index - 1, g_snapshot_count - index - 2 == 0 ? "" : "s", reset.backup);
     void *alert = get(get(CLS("NSAlert"), "alloc"), "init");
-    set_object(alert, "setMessageText:", string("Reset the folder to how it was when the app opened?"));
+    set_object(alert, "setMessageText:", string("Return to this snapshot?"));
     set_object(alert, "setInformativeText:", string(message));
     set_object(alert, "addButtonWithTitle:", string("Cancel")); /* first, so Return cancels */
-    set_object(alert, "addButtonWithTitle:", string("Reset"));
+    set_object(alert, "addButtonWithTitle:", string("Return"));
     long choice = MSG(long)(alert, SEL_("runModal"));
     get(alert, "release");
     if (choice != 1001) return;
 
     reset.apply = 1;
     run_reset(&reset);
-    if (reset.failed) snprintf(message, sizeof(message), "Reset was incomplete. Current files are backed up in %s", reset.backup);
-    else snprintf(message, sizeof(message), "Folder reset. Previous versions are in %s", reset.backup);
+    if (reset.failed) {
+        snprintf(message, sizeof(message), "Restore was incomplete, so no snapshots were removed. Backups are in %s", reset.backup);
+    } else {
+        discard_from(index + 1);
+        snprintf(message, sizeof(message), "Returned to \"%s\". Replaced files are in %s", name, reset.backup);
+    }
     add_message(message, 2);
+}
+
+static void on_pick_snapshot(void *self, void *command, void *sender) {
+    set_long(g_app, "stopModalWithCode:", 2000 + MSG(long)(sender, SEL_("tag")));
+}
+
+#define LIST_WIDTH 360.0
+#define ROW_TEXT_WIDTH (LIST_WIDTH - 24)
+
+typedef struct { void *box, *label, *cover, *more; int expanded; } Row;
+static Row g_rows[MAX_SNAPSHOTS];
+static void *g_row_list;
+
+/* Stacks the rows; a long one shows two lines until expanded */
+static double layout_rows(void) {
+    void *sample = make_label("x\nx", 13);
+    double two_lines = text_size(sample, ROW_TEXT_WIDTH).h;
+    double y = 0;
+    for (int i = 0; i < g_snapshot_count; i++) {
+        Row *row = &g_rows[i];
+        set_long(row->label, "setMaximumNumberOfLines:", 0);
+        double full = text_size(row->label, ROW_TEXT_WIDTH).h;
+        int is_long = full > two_lines + 1;
+        double text = is_long && !row->expanded ? two_lines : full;
+        if (is_long && !row->expanded) set_long(row->label, "setMaximumNumberOfLines:", 2);
+        double height = text + 14;
+        set_frame(row->box, 0, y, LIST_WIDTH, height);
+        set_frame(row->label, 12, 7, ROW_TEXT_WIDTH, text);
+        set_frame(row->cover, 0, 0, LIST_WIDTH, height);
+        set_bool(row->more, "setHidden:", !is_long);
+        set_object(row->more, "setTitle:", string(row->expanded ? "less" : "more\u2026"));
+        y += height;
+        if (is_long) {
+            set_frame(row->more, 0, y + 2, LIST_WIDTH, 24);
+            y += 26;
+        }
+        y += 6;
+    }
+    set_frame(g_row_list, 0, 0, LIST_WIDTH, y);
+    return y;
+}
+
+static void on_more_snapshot(void *self, void *command, void *sender) {
+    long index = MSG(long)(sender, SEL_("tag"));
+    g_rows[index].expanded = !g_rows[index].expanded;
+    layout_rows();
+}
+
+/* The list, oldest first; picking a row asks before returning to it */
+static void on_snapshots(void *self, void *command, void *sender) {
+    if (g_is_running || !g_snapshot_count) return;
+    g_row_list = make_view("FlippedView", 0, 0, LIST_WIDTH, 100);
+    for (int i = 0; i < g_snapshot_count; i++) {
+        Row *row = &g_rows[i];
+        row->expanded = 0;
+        row->box = make_box(0, 0, LIST_WIDTH, 40, color("unemphasizedSelectedContentBackgroundColor"), 0);
+
+        /* our own label, so every row's text starts at the same place */
+        row->label = make_label(g_snapshots[i].label, 13);
+        set_bool(row->label, "setSelectable:", 0);
+        set_bool(get(row->label, "cell"), "setTruncatesLastVisibleLine:", 1);
+        set_object(get(row->box, "contentView"), "addSubview:", row->label);
+
+        row->cover = make_button("", g_controller, "pickSnapshot:", 0, 0, LIST_WIDTH, 40);
+        set_bool(row->cover, "setTransparent:", 1);
+        set_long(row->cover, "setTag:", i);
+        set_object(get(row->box, "contentView"), "addSubview:", row->cover);
+        get(row->cover, "release");
+
+        row->more = make_button("more\u2026", g_controller, "moreSnapshot:", 0, 0, LIST_WIDTH, 24);
+        set_long(row->more, "setTag:", i);
+        set_object(g_row_list, "addSubview:", row->box);
+        set_object(g_row_list, "addSubview:", row->more);
+        get(row->box, "release");
+        get(row->more, "release");
+    }
+    /* leave room for expanding, up to a limit, then scroll */
+    for (int i = 0; i < g_snapshot_count; i++) g_rows[i].expanded = 1;
+    double tallest = layout_rows();
+    for (int i = 0; i < g_snapshot_count; i++) g_rows[i].expanded = 0;
+    layout_rows();
+    double visible = tallest < 320 ? tallest : 320;
+
+    void *scroll = make_view("NSScrollView", 0, 0, LIST_WIDTH, visible);
+    set_bool(scroll, "setHasVerticalScroller:", 1);
+    set_bool(scroll, "setDrawsBackground:", 0);
+    set_object(scroll, "setDocumentView:", g_row_list);
+    get(g_row_list, "release");
+
+    void *alert = get(get(CLS("NSAlert"), "alloc"), "init");
+    set_object(alert, "setMessageText:", string("Snapshots"));
+    set_object(alert, "setInformativeText:", string("Choose a point to return to."));
+    set_object(alert, "setAccessoryView:", scroll);
+    set_object(alert, "addButtonWithTitle:", string("Close"));
+    long choice = MSG(long)(alert, SEL_("runModal"));
+    get(alert, "release");
+    get(scroll, "release");
+    if (choice >= 2000 && choice < 2000 + g_snapshot_count) return_to_snapshot((int)(choice - 2000));
 }
 
 static void on_close(void *self, void *command, void *note) {
     if (g_child > 0) kill(g_child, SIGTERM);
-    discard_snapshot();
+    discard_from(0);
     set_object(g_app, "terminate:", NULL);
 }
 static signed char on_command(void *self, void *command, void *view, void *action) {
@@ -2826,7 +3027,9 @@ static int run_native_window(const char *exe_path, const char *folder) {
     add_method(type, SEL_("send:"), (void (*)(void))on_send, "v@:@");
     add_method(type, SEL_("showKeys:"), (void (*)(void))on_keys, "v@:@");
     add_method(type, SEL_("openFolder:"), (void (*)(void))on_open_folder, "v@:@");
-    add_method(type, SEL_("resetFolder:"), (void (*)(void))on_reset, "v@:@");
+    add_method(type, SEL_("showSnapshots:"), (void (*)(void))on_snapshots, "v@:@");
+    add_method(type, SEL_("pickSnapshot:"), (void (*)(void))on_pick_snapshot, "v@:@");
+    add_method(type, SEL_("moreSnapshot:"), (void (*)(void))on_more_snapshot, "v@:@");
     add_method(type, SEL_("modelChanged:"), (void (*)(void))on_model, "v@:@");
     add_method(type, SEL_("textDidChange:"), (void (*)(void))on_text, "v@:@");
     add_method(type, SEL_("windowWillClose:"), (void (*)(void))on_close, "v@:@");
@@ -2935,8 +3138,8 @@ static int run_native_window(const char *exe_path, const char *folder) {
     g_send = make_button("Send", g_controller, "send:", WIDTH - 82, 12, 72, 32);
     g_keys = make_button("Keys", g_controller, "showKeys:", WIDTH - 90, HEIGHT - 32, 78, 24);
 
-    take_snapshot();
-    g_reset = make_button("Reset", g_controller, "resetFolder:", WIDTH - 172, HEIGHT - 32, 78, 24);
+    add_snapshot("When the app opened");
+    g_reset = make_button("Snapshots", g_controller, "showSnapshots:", WIDTH - 196, HEIGHT - 32, 102, 24);
     if (g_snapshot_problem[0]) {
         set_bool(g_reset, "setEnabled:", 0);
         set_object(g_reset, "setToolTip:", string(g_snapshot_problem));
@@ -3081,6 +3284,8 @@ int main(int argc, char **argv) {
             system("osascript -e 'display alert \"Open a project folder in Finder first.\"'");
             return 1;
         }
+
+
         char *base = strrchr(cwd_buf, '/');
 
         char exe_path[1024];
