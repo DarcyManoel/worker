@@ -1410,7 +1410,9 @@ static int g_turn_prompt = 0, g_turn_completion = 0;
 static char g_error[160];
 
 static void *g_app, *g_controller, *g_list, *g_scroll, *g_spinner, *g_status;
-static void *g_input, *g_input_box, *g_input_scroll, *g_measure, *g_popup, *g_send, *g_keys;
+static void *g_input, *g_input_box, *g_input_scroll, *g_measure, *g_popup, *g_send, *g_keys, *g_reset;
+static char g_snapshot[128]; /* empty when there is no usable snapshot */
+static char g_snapshot_problem[128];
 static const char *g_exe_path;
 static double g_message_top = 12, g_list_height = 400;
 static int g_is_running = 0;
@@ -2218,6 +2220,7 @@ static void set_running(int running) {
     set_object(g_send, "setBezelColor:", running ? color("systemRedColor") : NULL);
     set_bool(g_popup, "setEnabled:", !running);
     set_bool(g_keys, "setEnabled:", !running);
+    set_bool(g_reset, "setEnabled:", !running && !g_snapshot_problem[0]);
     set_object(g_spinner, running ? "startAnimation:" : "stopAnimation:", NULL);
 }
 
@@ -2506,8 +2509,247 @@ static void on_open_folder(void *self, void *command, void *sender) {
 }
 static void on_model(void *self, void *command, void *sender) { update_key_dot(); }
 static void on_text(void *self, void *command, void *note) { layout_input(); }
+/* ---- Reset: put the folder back to how it was when the window opened ---- */
+
+#define SNAPSHOT_FILES 5000
+#define SNAPSHOT_BYTES (200LL * 1024 * 1024)
+
+static int g_snapshot_files;
+static long long g_snapshot_bytes;
+
+/* Creates every folder above path, refusing to pass through a link */
+static int make_parents(const char *path) {
+    char part[2048];
+    snprintf(part, sizeof(part), "%s", path);
+    for (char *p = part + 1; *p; p++) {
+        if (*p != '/') continue;
+        *p = '\0';
+        struct stat st;
+        if (lstat(part, &st) != 0) {
+            if (mkdir(part, 0700) != 0) return 0;
+        } else if (!S_ISDIR(st.st_mode) && part[0] != '/') {
+            return 0;
+        }
+        *p = '/';
+    }
+    return 1;
+}
+
+static int same_file(const char *a, const char *b) {
+    struct stat first, second;
+    if (lstat(a, &first) != 0 || lstat(b, &second) != 0) return 0;
+    if (!S_ISREG(first.st_mode) || !S_ISREG(second.st_mode) || first.st_size != second.st_size) return 0;
+    FILE *x = fopen(a, "rb"), *y = fopen(b, "rb");
+    int same = x && y;
+    char left[8192], right[8192];
+    size_t n;
+    while (same && (n = fread(left, 1, sizeof(left), x)) > 0) {
+        same = fread(right, 1, n, y) == n && memcmp(left, right, n) == 0;
+    }
+    if (x) fclose(x);
+    if (y) fclose(y);
+    return same;
+}
+
+/* Copies beside the target and renames over it, so a running program is replaced safely */
+static int place_copy(const char *from, const char *to, mode_t mode) {
+    char temporary[2100];
+    snprintf(temporary, sizeof(temporary), "%s.resetting", to);
+    FILE *in = fopen(from, "rb");
+    if (!in) return 0;
+    FILE *out = fopen(temporary, "wb");
+    int ok = out != NULL;
+    char chunk[8192];
+    size_t n;
+    while (ok && (n = fread(chunk, 1, sizeof(chunk), in)) > 0) ok = fwrite(chunk, 1, n, out) == n;
+    if (ferror(in)) ok = 0;
+    fclose(in);
+    if (out && fclose(out) != 0) ok = 0;
+    if (ok) ok = chmod(temporary, mode & 0777) == 0 && rename(temporary, to) == 0;
+    if (!ok) remove(temporary);
+    return ok;
+}
+
+typedef int (*Visit)(const char *relative, const struct stat *st, void *context);
+
+/* Visits files and folders under root, parents first. Links, .git and .DS_Store are left alone. */
+static int walk(const char *root, const char *relative, Visit visit, void *context) {
+    char directory[2048];
+    snprintf(directory, sizeof(directory), "%s%s%s", root, *relative ? "/" : "", relative);
+    DIR *dir = opendir(directory);
+    if (!dir) return 0;
+    int ok = 1;
+    struct dirent *entry;
+    while (ok && (entry = readdir(dir))) {
+        const char *name = entry->d_name;
+        if (!strcmp(name, ".") || !strcmp(name, "..") || !strcmp(name, ".git") || !strcmp(name, ".DS_Store")) continue;
+        char child[2048], full[2048];
+        snprintf(child, sizeof(child), "%s%s%s", relative, *relative ? "/" : "", name);
+        snprintf(full, sizeof(full), "%s/%s", root, child);
+        struct stat st;
+        if (lstat(full, &st) != 0) ok = 0;
+        else if (S_ISDIR(st.st_mode)) ok = visit(child, &st, context) && walk(root, child, visit, context);
+        else if (S_ISREG(st.st_mode)) ok = visit(child, &st, context);
+    }
+    closedir(dir);
+    return ok;
+}
+
+static int save_entry(const char *relative, const struct stat *st, void *context) {
+    char copy[2048];
+    snprintf(copy, sizeof(copy), "%s/%s", g_snapshot, relative);
+    if (S_ISDIR(st->st_mode)) return mkdir(copy, 0700) == 0;
+    g_snapshot_files++;
+    g_snapshot_bytes += st->st_size;
+    if (g_snapshot_files > SNAPSHOT_FILES || g_snapshot_bytes > SNAPSHOT_BYTES) return 0;
+    return place_copy(relative, copy, st->st_mode);
+}
+
+static int remove_tree_entry(const char *path) {
+    struct stat st;
+    if (lstat(path, &st) != 0) return 0;
+    if (S_ISDIR(st.st_mode)) {
+        DIR *dir = opendir(path);
+        struct dirent *entry;
+        while (dir && (entry = readdir(dir))) {
+            if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
+            char child[2048];
+            snprintf(child, sizeof(child), "%s/%s", path, entry->d_name);
+            remove_tree_entry(child);
+        }
+        if (dir) closedir(dir);
+    }
+    return remove(path) == 0;
+}
+
+static void discard_snapshot(void) {
+    if (g_snapshot[0]) remove_tree_entry(g_snapshot);
+    g_snapshot[0] = '\0';
+}
+
+/* The working directory is the folder being snapshotted */
+static void take_snapshot(void) {
+    char folder[1024];
+    const char *home = getenv("HOME");
+    if (!getcwd(folder, sizeof(folder)) || !strcmp(folder, "/") || (home && !strcmp(folder, home))) {
+        snprintf(g_snapshot_problem, sizeof(g_snapshot_problem), "Reset is off for your home folder and the disk root");
+        return;
+    }
+    snprintf(g_snapshot, sizeof(g_snapshot), "/tmp/coworker-snapshot-XXXXXX");
+    if (!mkdtemp(g_snapshot)) {
+        g_snapshot[0] = '\0';
+        snprintf(g_snapshot_problem, sizeof(g_snapshot_problem), "Reset is off: could not create the snapshot");
+        return;
+    }
+    if (!walk(".", "", save_entry, NULL)) {
+        /* a partial snapshot would make a reset delete files it never saved */
+        discard_snapshot();
+        snprintf(g_snapshot_problem, sizeof(g_snapshot_problem),
+                 "Reset is off: the folder is over 200 MB or 5,000 files, or something in it is unreadable");
+    }
+}
+
+typedef struct { int apply; int changed; int failed; char backup[1200]; } Reset;
+
+/* First pass, over the folder as it is now: keep a copy of anything about to change */
+static int clear_entry(const char *relative, const struct stat *st, void *context) {
+    Reset *reset = context;
+    if (S_ISDIR(st->st_mode)) return 1;
+    char saved[2048];
+    snprintf(saved, sizeof(saved), "%s/%s", g_snapshot, relative);
+    struct stat old;
+    int existed = lstat(saved, &old) == 0 && S_ISREG(old.st_mode);
+    if (existed && same_file(relative, saved)) return 1;
+    if (!existed) reset->changed++;
+    if (!reset->apply) return 1;
+    char backup[3300];
+    snprintf(backup, sizeof(backup), "%s/%s", reset->backup, relative);
+    if (!make_parents(backup) || !place_copy(relative, backup, st->st_mode)) reset->failed++;
+    else if (!existed && remove(relative) != 0) reset->failed++;
+    return 1;
+}
+
+/* Removes folders made since the snapshot, once they are empty */
+static void prune_folders(const char *relative) {
+    DIR *dir = opendir(*relative ? relative : ".");
+    if (!dir) return;
+    struct dirent *entry;
+    while ((entry = readdir(dir))) {
+        if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..") || !strcmp(entry->d_name, ".git")) continue;
+        char child[2048], saved[2200];
+        snprintf(child, sizeof(child), "%s%s%s", relative, *relative ? "/" : "", entry->d_name);
+        struct stat st, old;
+        if (lstat(child, &st) != 0 || !S_ISDIR(st.st_mode)) continue;
+        prune_folders(child);
+        snprintf(saved, sizeof(saved), "%s/%s", g_snapshot, child);
+        if (lstat(saved, &old) != 0) rmdir(child);
+    }
+    closedir(dir);
+}
+
+/* Second pass, over the snapshot: put back whatever differs or is missing */
+static int restore_entry(const char *relative, const struct stat *st, void *context) {
+    Reset *reset = context;
+    struct stat now;
+    int present = lstat(relative, &now) == 0;
+    if (S_ISDIR(st->st_mode)) {
+        if (!reset->apply) return 1;
+        if (present && !S_ISDIR(now.st_mode)) reset->failed++;
+        else if (!present && mkdir(relative, st->st_mode & 0777) != 0) reset->failed++;
+        return 1;
+    }
+    char saved[2048];
+    snprintf(saved, sizeof(saved), "%s/%s", g_snapshot, relative);
+    if (present && same_file(relative, saved)) return 1;
+    reset->changed++;
+    if (reset->apply && (!make_parents(relative) || !place_copy(saved, relative, st->st_mode))) reset->failed++;
+    return 1;
+}
+
+/* With apply unset this only counts what would change */
+static void run_reset(Reset *reset) {
+    reset->changed = reset->failed = 0;
+    if (!walk(".", "", clear_entry, reset)) reset->failed++;
+    /* nothing is overwritten unless every current file was backed up */
+    if (reset->apply && reset->failed) return;
+    if (reset->apply) prune_folders("");
+    if (!walk(g_snapshot, "", restore_entry, reset)) reset->failed++;
+}
+
+static void on_reset(void *self, void *command, void *sender) {
+    if (g_is_running || !g_snapshot[0]) return;
+    Reset reset = {0};
+    run_reset(&reset);
+    if (!reset.changed && !reset.failed) {
+        set_status("Nothing to reset");
+        return;
+    }
+    const char *home = getenv("HOME");
+    snprintf(reset.backup, sizeof(reset.backup), "%s/.coworker_reset_backups/%lld", home ? home : "/tmp", now_ms());
+
+    char message[1600];
+    snprintf(message, sizeof(message),
+             "%d file%s will be restored or removed, including any changes you made yourself. "
+             "The current versions are saved first in %s", reset.changed, reset.changed == 1 ? "" : "s", reset.backup);
+    void *alert = get(get(CLS("NSAlert"), "alloc"), "init");
+    set_object(alert, "setMessageText:", string("Reset the folder to how it was when the app opened?"));
+    set_object(alert, "setInformativeText:", string(message));
+    set_object(alert, "addButtonWithTitle:", string("Cancel")); /* first, so Return cancels */
+    set_object(alert, "addButtonWithTitle:", string("Reset"));
+    long choice = MSG(long)(alert, SEL_("runModal"));
+    get(alert, "release");
+    if (choice != 1001) return;
+
+    reset.apply = 1;
+    run_reset(&reset);
+    if (reset.failed) snprintf(message, sizeof(message), "Reset was incomplete. Current files are backed up in %s", reset.backup);
+    else snprintf(message, sizeof(message), "Folder reset. Previous versions are in %s", reset.backup);
+    add_message(message, 2);
+}
+
 static void on_close(void *self, void *command, void *note) {
     if (g_child > 0) kill(g_child, SIGTERM);
+    discard_snapshot();
     set_object(g_app, "terminate:", NULL);
 }
 static signed char on_command(void *self, void *command, void *view, void *action) {
@@ -2584,6 +2826,7 @@ static int run_native_window(const char *exe_path, const char *folder) {
     add_method(type, SEL_("send:"), (void (*)(void))on_send, "v@:@");
     add_method(type, SEL_("showKeys:"), (void (*)(void))on_keys, "v@:@");
     add_method(type, SEL_("openFolder:"), (void (*)(void))on_open_folder, "v@:@");
+    add_method(type, SEL_("resetFolder:"), (void (*)(void))on_reset, "v@:@");
     add_method(type, SEL_("modelChanged:"), (void (*)(void))on_model, "v@:@");
     add_method(type, SEL_("textDidChange:"), (void (*)(void))on_text, "v@:@");
     add_method(type, SEL_("windowWillClose:"), (void (*)(void))on_close, "v@:@");
@@ -2692,8 +2935,15 @@ static int run_native_window(const char *exe_path, const char *folder) {
     g_send = make_button("Send", g_controller, "send:", WIDTH - 82, 12, 72, 32);
     g_keys = make_button("Keys", g_controller, "showKeys:", WIDTH - 90, HEIGHT - 32, 78, 24);
 
-    void *views[] = {header, folder_label, folder_button, g_scroll, g_spinner, g_status, g_input_box, g_popup, g_send, g_keys};
-    for (int i = 0; i < 10; i++) set_object(content, "addSubview:", views[i]);
+    take_snapshot();
+    g_reset = make_button("Reset", g_controller, "resetFolder:", WIDTH - 172, HEIGHT - 32, 78, 24);
+    if (g_snapshot_problem[0]) {
+        set_bool(g_reset, "setEnabled:", 0);
+        set_object(g_reset, "setToolTip:", string(g_snapshot_problem));
+    }
+
+    void *views[] = {header, folder_label, folder_button, g_scroll, g_spinner, g_status, g_input_box, g_popup, g_send, g_keys, g_reset};
+    for (int i = 0; i < 11; i++) set_object(content, "addSubview:", views[i]);
 
     update_key_dot();
     layout_input();
